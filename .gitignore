@@ -1,0 +1,24 @@
+/build*/
+/out/
+/.qtcreator/
+/.vs/
+*.user*
+CMakeUserPresets.json
+
+# Local model storage and downloaded model weights
+/models/
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.tflite
+
+# Local transcription files and Python environments
+/results/
+/downloads/
+/.runtime/
+/.venv/
+__pycache__/
+*.pyc
+/.env
