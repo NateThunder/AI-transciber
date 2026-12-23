@@ -1,0 +1,50 @@
+#pragma once
+#include "StaffRhythm.h"
+#include <QSvgRenderer>
+
+namespace mt
+{
+// MuseScore Studio runs as a separate converter. MT owns the document and all editing.
+class MuseEngraving : public QObject
+{
+    Q_OBJECT
+  public:
+    explicit MuseEngraving(QObject *parent);
+    ~MuseEngraving() override;
+    void request(const Score &score, int part, const StaffRhythm &rhythm, int width, int measures);
+    void reset();
+    bool ready() const { return !systems.isEmpty(); }
+    QVector<int> starts() const;
+    int x(int tick, int row) const;
+    int barX(int bar, int row) const;
+    void draw(QPainter &painter, int row, int top, int bottom) const;
+    static QString executable();
+
+  signals:
+    void updated();
+    void failed(QString reason);
+
+  private:
+    struct System
+    {
+        int page, first;
+        double offset;
+        QRectF bounds;
+        QMap<int, double> positions;
+        QMap<int, double> bars;
+    };
+    QVector<System> systems;
+    QVector<QSharedPointer<QSvgRenderer>> pages;
+    QTimer delay, timeout;
+    QProcess process;
+    QTemporaryDir folder;
+    QByteArray input;
+    QVector<int> boundaries;
+    QSet<int> onsets;
+    int targetWidth = 0;
+    bool stale = false, linear = false;
+    int lineAt(int tick, int row) const;
+    void run();
+    bool load();
+};
+} // namespace mt

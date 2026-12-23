@@ -22,6 +22,4 @@ Save status / Undo / Redo / Synchronisation
 ```
 
 Use charcoal panels, amber controls, a cream notation canvas and resizable panels.
-The current implementation is the starter window. The full reference layout is a future implementation.
-
-GUI controls will call the project engine and launch Python transcription through QProcess. Keep model loading and musical processing in their corresponding modules as those are introduced.
+Views.cpp draws and edits the linked staff, TAB, piano roll, automation lane and fretboard. Transport.cpp schedules MIDI and plays attached recordings. The shared model and undo history live in ../Score.cpp and ../Document.cpp. MainWindow.cpp launches ../exchange.py with QProcess for saved V1 results and file conversion.
