@@ -1,0 +1,49 @@
+#pragma once
+#include "Views.h"
+#include <QAudioOutput>
+#include <QMediaPlayer>
+
+namespace mt
+{
+class Transport : public QObject
+{
+    Q_OBJECT
+  public:
+    Transport(Document &doc, Display &display);
+    ~Transport();
+    void audition(int pitch, int program);
+    void toggle();
+    void stop();
+    void rewind();
+    bool written = false, original = false, loop = false;
+    bool playing() const
+    {
+        return timer.isActive();
+    }
+    QAudioOutput audio;
+  signals:
+    void position();
+
+  private:
+    Document &d;
+    Display &v;
+    void *device = nullptr;
+    QMediaPlayer player;
+    QElapsedTimer elapsed;
+    QTimer timer, preview;
+    QVector<Span> spans;
+    struct Event
+    {
+        double ms;
+        int message;
+        int noteId = 0;
+    };
+    QVector<Event> events;
+    int cursor = 0, section = 0, paused = -1, origin = 0;
+    void send(int message);
+    void silence();
+    void schedule();
+    void dispatch(double ms);
+    void advance();
+};
+} // namespace mt

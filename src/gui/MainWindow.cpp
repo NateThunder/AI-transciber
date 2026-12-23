@@ -1,15 +1,1436 @@
 #include "MainWindow.h"
+#include "Transport.h"
+#include "MuseEngraving.h"
+#include "Studio.h"
+#include "Tuning.h"
+using namespace mt;
 
-#include <QLabel>
-
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
+namespace
 {
-    setWindowTitle("MT Application");
-    resize(1100, 720);
+class Workspace : public QObject
+{
+  public:
+    MainWindow *window;
+    Document d;
+    Studio *studio = nullptr;
+    Display view;
+    Transport transport{d, view};
+    Canvas *staff = new Canvas(d, view, View::Staff);
+    Canvas *roll = new Canvas(d, view, View::Roll);
+    Canvas *neck = new Canvas(d, view, View::Neck);
+    Canvas *lane = new Canvas(d, view, View::Lane);
+    QTabWidget *tabs = new QTabWidget;
+    QDockWidget *dock = new QDockWidget("Piano roll", window);
+    QWidget *midi = new QWidget;
+    QScrollArea *scoreArea = nullptr, *rollArea = nullptr, *laneArea = nullptr;
+    QComboBox *voices = new QComboBox, *snapBox = new QComboBox;
+    QTabBar *trackTabs = new QTabBar;
+    QMenu *viewMenu = nullptr;
+    QAction *fretAction = nullptr, *mute = nullptr;
+    QSpinBox *tempo = new QSpinBox;
+    QLabel *status = new QLabel;
+    QAction *play = nullptr, *back = nullptr, *forward = nullptr, *original = nullptr;
+    QSettings settings{QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor"};
+    int mode = -1;
+    bool syncingScroll = false;
+    explicit Workspace(MainWindow *parent) : QObject(parent), window(parent)
+    {
+        d.setParent(this);
+        d.locate(0, d.track().strings() - 1, true);
+        staff->setObjectName("staff");
+        roll->setObjectName("roll");
+        lane->setObjectName("lane");
+        neck->setObjectName("neck");
+        view.mode = StaffMode(qBound(0, settings.value("staffMode", 0).toInt(), 2));
+        view.highlightBeat = settings.value("highlightBeat", true).toBool();
+        view.museScore = settings.value("museScore", true).toBool() && !MuseEngraving::executable().isEmpty();
+        view.page = settings.value("page", true).toBool();
+        view.measures = qBound(1, settings.value("measures", 12).toInt(), 12);
+        view.staffSize = qBound(60, settings.value("staffSize", 67).toInt(), 135);
+        view.tabSpacing = qBound(12, settings.value("tabSpacing", 15).toInt(), 26);
+        view.light = settings.value("light", false).toBool();
+        view.zoom = qBound(45, settings.value("zoom", 100).toInt(), 320);
+        view.labels = settings.value("labels", 0).toInt();
+        window->installEventFilter(this);
+        dock->setObjectName("pianoRoll");
+        window->setCentralWidget(tabs);
+        window->setMinimumSize(820, 610);
+        window->resize(1280, 900);
+        auto score = new QWidget;
+        auto column = new QVBoxLayout(score);
+        column->setSpacing(0);
+        column->setContentsMargins(0, 0, 0, 0);
+        scoreArea = area(staff);
+        scoreArea->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        scoreArea->viewport()->installEventFilter(this);
+        for (auto canvas : {staff, roll, lane})
+            canvas->resizeContent();
 
-    auto *title = new QLabel("MT Application", this);
-    title->setAlignment(Qt::AlignCenter);
-    title->setStyleSheet("background: #191b1d; color: #ffbf55; font: 24pt 'Segoe UI';");
-    setCentralWidget(title);
+        column->addWidget(scoreArea, 1);
+        column->addWidget(neck);
+        neck->hide();
+        tabs->addTab(score, "Score + TAB");
+        tabs->tabBar()->setAutoHide(true);
+        dock->setAllowedAreas(Qt::BottomDockWidgetArea);
+        dock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
+        window->addDockWidget(Qt::BottomDockWidgetArea, dock);
+        auto layout = new QVBoxLayout(midi);
+        layout->setSpacing(0);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto toolbar = new QToolBar("MIDI");
+        layout->addWidget(toolbar);
+        rollArea = area(roll);
+        laneArea = area(lane);
+        laneArea->setFixedHeight(86);
+        laneArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        laneArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        layout->addWidget(rollArea, 1);
+        layout->addWidget(laneArea);
+        midi->setMinimumHeight(165);
+        for (auto a : {scoreArea, rollArea})
+            connect(a->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this, a](int x) {
+                if (a == rollArea)
+                    laneArea->horizontalScrollBar()->setValue(x);
+                if (view.page || syncingScroll || transport.playing())
+                    return;
+                QScopedValueRollback guard(syncingScroll, true);
+                auto other = a == scoreArea ? rollArea : scoreArea;
+                other->horizontalScrollBar()->setValue(staff->linkedScroll(x, a == scoreArea));
+            });
+        setupMenus();
+        setupToolbars(toolbar);
+        studio = new Studio(d, window);
+        viewMenu->addAction(studio->toggleViewAction());
+        window->findChild<QToolBar *>("transport")->addAction(studio->toggleViewAction());
+        connect(studio, &Studio::openScore, this, &Workspace::open);
+        setupNavigation();
+        setupAppearance();
+        window->statusBar()->addWidget(status, 1);
+        connect(&d, &Document::warning, this,
+                [this](QString message) { window->statusBar()->showMessage(message, 5500); });
+        connect(&d, &Document::changed, this, [this] { refresh(); });
+        connect(&d, &Document::moved, this, [this] { refresh(); });
+        connect(tabs, &QTabWidget::currentChanged, this, [this](int index) {
+            auto visible = index == 1 ? rollArea : scoreArea;
+            auto other = index == 1 ? scoreArea : rollArea;
+            if (!view.page)
+                visible->horizontalScrollBar()->setValue(staff->linkedScroll(other->horizontalScrollBar()->value(), other == scoreArea));
+            visible->widget()->setFocus();
+        });
+        connect(&transport, &Transport::position, this, [this] {
+            if (play->text() != (transport.playing() ? "Pause" : "Play"))
+            {
+                play->setText(transport.playing() ? "Pause" : "Play");
+                updateTransportIcons();
+            }
+            if (view.playhead >= 0)
+            {
+                staff->focusNote();
+                auto a = rollArea;
+                auto scroll = a->horizontalScrollBar();
+                int x = view.x(view.playhead);
+                if (x < scroll->value() || x > scroll->value() + a->viewport()->width() - 25)
+                    scroll->setValue(x - 100);
+            }
+            repaintViews();
+        });
+        connect(dock, &QDockWidget::topLevelChanged, this, [this](bool floating) {
+            if (mode != 1)
+                settings.setValue("layout", mode = floating ? 2 : 0);
+        });
+        setMode(settings.value("layout", 0).toInt());
+        bool restored = window->restoreState(settings.value("workbench").toByteArray(), 1);
+        if (mode == 1)
+            tabs->setTabVisible(1, settings.value("rollTabVisible", true).toBool());
+        refresh();
+        QTimer::singleShot(0, this, [this, restored] {
+            if (!restored)
+                window->resizeDocks({dock}, {280}, Qt::Vertical);
+            rollArea->verticalScrollBar()->setValue(Canvas::row(64) - 55);
+            staff->setFocus();
+            if (QCoreApplication::arguments().size() > 1)
+                open(QCoreApplication::arguments()[1]);
+        });
+    }
+    QScrollArea *area(Canvas *canvas)
+    {
+        auto a = new QScrollArea;
+        a->setFrameShape(QFrame::NoFrame);
+        a->setWidget(canvas);
+        a->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        return a;
+    }
+    void setMode(int value)
+    {
+        mode = value;
+        if (value == 1)
+        {
+            dock->hide();
+            dock->setWidget(nullptr);
+            tabs->addTab(midi, "Piano roll");
+            tabs->setCurrentWidget(midi);
+        }
+        else
+        {
+            tabs->removeTab(tabs->indexOf(midi));
+            dock->setWidget(midi);
+            dock->setFloating(value == 2);
+            dock->show();
+            if (value == 2)
+                dock->resize(1000, 430);
+        }
+        midi->show();
+        settings.setValue("layout", value);
+    }
+    void repaintViews()
+    {
+        for (auto a : {scoreArea, rollArea, laneArea})
+            a->widget()->update(a->viewport()->rect().translated(-a->widget()->pos()));
+    }
+    void refresh()
+    {
+        if (!view.showTab(d.track()))
+            d.tab = false;
+        else if (!view.showScore(d.track()))
+            d.tab = true;
+        tabs->setTabText(0, !view.showTab(d.track()) ? "Score" : !view.showScore(d.track()) ? "TAB" : "Score + TAB");
+        QSignalBlocker blocked(trackTabs), blockTempo(tempo), blockVoice(voices);
+        while (trackTabs->count() > d.score.tracks.size())
+            trackTabs->removeTab(trackTabs->count() - 1);
+        for (int i = 0; i < d.score.tracks.size(); ++i)
+        {
+            const auto &track = d.score.tracks.at(i);
+            QString label = QString("%1   %2%3").arg(i + 1).arg(track.mute ? "[M] " : "").arg(track.name);
+            if (trackTabs->count() == i)
+                trackTabs->addTab(label);
+            else
+                trackTabs->setTabText(i, label);
+            trackTabs->setTabToolTip(
+                i, QString("MIDI program %1 · Double-click to edit instrument").arg(track.program));
+        }
+        trackTabs->setTabsClosable(d.score.tracks.size() > 1);
+        trackTabs->setCurrentIndex(d.part);
+        mute->setChecked(d.track().mute);
+        tempo->setValue(d.score.bpm);
+        voices->setCurrentIndex(d.voice - 1);
+        window->setWindowTitle(d.score.title + (d.dirty() ? " *" : "") + " - MT Application");
+        back->setEnabled(d.canUndo());
+        forward->setEnabled(d.canRedo());
+        original->setEnabled(!d.score.audio.isEmpty());
+        if (d.score.audio.isEmpty())
+            original->setChecked(false);
+        int bar = d.score.barAt(d.tick);
+        auto b = d.score.bars[bar];
+        QString detail;
+        if (d.selection.size() == 1)
+        {
+            if (auto n = d.track().find(*d.selection.begin()))
+            {
+                detail = QString("%1    %2 ticks    Velocity %3    Offset %4")
+                             .arg(pitchName(n->pitch, d.track().flats))
+                             .arg(n->length)
+                             .arg(n->velocity)
+                             .arg(n->offset);
+                if (n->string >= 0)
+                    detail += QString("    %1:%2%3")
+                                  .arg(n->string + 1)
+                                  .arg(d.track().fret(n->pitch, n->string))
+                                  .arg(n->locked ? "  Locked" : "");
+                else if (d.track().guitar)
+                    detail += "    No playable string";
+            }
+        }
+        else if (d.selection.size() > 1)
+            detail = QString("%1 notes selected").arg(d.selection.size());
+        else
+            detail = d.tab ? (view.showScore(d.track()) ? "Digits enter frets     Tab switches staff     R inserts rest"
+                                                       : "Digits enter frets     R inserts rest")
+                           : "Arrows move pitch     0 auto-assigns     Digits choose string";
+        status->setText(QString("  %1     |     Bar %2    %3/%4     |     %5")
+                            .arg(d.dirty()          ? "Unsaved"
+                                 : d.path.isEmpty() ? "New"
+                                                    : "Saved")
+                            .arg(bar + 1)
+                            .arg(b.beats)
+                            .arg(b.unit)
+                            .arg(detail));
+    }
+    template <class F> QAction *action(QMenu *menu, QString name, QKeySequence keys, F fn)
+    {
+        auto a = menu->addAction(name);
+        if (!keys.isEmpty())
+            a->setShortcut(keys);
+        a->setShortcutContext(Qt::ApplicationShortcut);
+        connect(a, &QAction::triggered, this, fn);
+        return a;
+    }
+    bool confirm()
+    {
+        if (!d.dirty())
+            return true;
+        auto choice = QMessageBox::question(window, "MT", "Save changes to " + d.score.title + "?",
+                                            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        return choice == QMessageBox::Discard || (choice == QMessageBox::Save && save());
+    }
+    bool eventFilter(QObject *watched, QEvent *e) override
+    {
+        if (e->type() == QEvent::Resize && scoreArea && watched == scoreArea->viewport())
+        {
+            // Keep wrapping stable when the new layout adds or removes a vertical scrollbar.
+            int width = scoreArea->maximumViewportSize().width() - scoreArea->verticalScrollBar()->sizeHint().width();
+            if (width > 0 && view.viewportWidth != width)
+            {
+                view.viewportWidth = width;
+                staff->resizeContent();
+            }
+        }
+        if (watched == window && e->type() == QEvent::Close && (!confirm() || (studio && !studio->confirmClose())))
+        {
+            e->ignore();
+            return true;
+        }
+        if (watched == window && e->type() == QEvent::Close)
+        {
+            settings.setValue("workbench", window->saveState(1));
+            settings.setValue("activity", pages->currentIndex());
+            if (mode == 1)
+                settings.setValue("rollTabVisible", tabs->isTabVisible(1));
+        }
+        return false;
+    }
+    bool save(bool as = false)
+    {
+        QString path = as ? QString() : d.path;
+        if (path.isEmpty())
+            path =
+                QFileDialog::getSaveFileName(window, "Save project", d.score.title + ".mt", "MT project (*.mt)");
+        if (path.isEmpty())
+            return false;
+        if (!path.endsWith(".mt", Qt::CaseInsensitive))
+            path += ".mt";
+        if (d.save(path))
+            return true;
+        QMessageBox::warning(window, "Save failed", "Could not write " + path);
+        return false;
+    }
+    QByteArray convert(QString operation, QString input, QString output = {})
+    {
+        QProcess worker;
+        worker.setProgram(QStandardPaths::findExecutable("python").isEmpty() ? "py" : "python");
+        worker.setArguments(
+            {"-X", "utf8", QCoreApplication::applicationDirPath() + "/exchange.py", operation, input, output});
+        QProgressDialog progress("Converting " + QFileInfo(input).fileName(), "Cancel", 0, 0, window);
+        progress.setWindowModality(Qt::ApplicationModal);
+        worker.start();
+        if (!worker.waitForStarted())
+            throw std::runtime_error("Python could not start. Check your PATH.");
+        while (!worker.waitForFinished(70) && worker.state() != QProcess::NotRunning)
+        {
+            QApplication::processEvents();
+            if (progress.wasCanceled())
+            {
+                worker.kill();
+                worker.waitForFinished();
+                throw std::runtime_error("Conversion cancelled.");
+            }
+        }
+        if (worker.exitCode() || worker.exitStatus() != QProcess::NormalExit)
+            throw std::runtime_error(worker.readAllStandardError().right(1500).constData());
+        return worker.readAllStandardOutput();
+    }
+    void open(QString path)
+    {
+        if (path.isEmpty() || !confirm())
+            return;
+        transport.stop();
+        try
+        {
+            bool native = path.endsWith(".mt", Qt::CaseInsensitive);
+            QFile file(path);
+            if (native && !file.open(QFile::ReadOnly))
+                throw std::runtime_error(file.errorString().toStdString());
+            Score incoming = Score::parse(native ? file.readAll() : convert("read", path));
+            const auto suffix = QFileInfo(path).suffix().toLower();
+            if (!native && QStringList{"mid", "midi", "json", ""}.contains(suffix))
+            {
+                for (auto &track : incoming.tracks)
+                    quantise(track);
+                incoming.rebuild();
+            }
+            if (!native)
+                for (auto &t : incoming.tracks)
+                {
+                    if (t.guitar &&
+                        std::any_of(t.notes.begin(), t.notes.end(), [](auto &n) { return n.string < 0; }))
+                    {
+                        auto &current = d.track();
+                        if (path.endsWith(".mid", Qt::CaseInsensitive) ||
+                            path.endsWith(".midi", Qt::CaseInsensitive))
+                        {
+                            t.tuning = current.tuning;
+                            t.low = current.low;
+                            t.high = current.high;
+                            t.capo = current.capo;
+                            t.partialCapo = current.partialCapo;
+                            t.partialMask = current.partialMask;
+                            t.bass = current.bass;
+                            t.tuningLabel = current.tuningLabel;
+                            t.showTuning = current.showTuning;
+                            t.flats = current.flats;
+                        }
+                        t.optimise();
+                    }
+                }
+            d.replace(std::move(incoming), native ? path : QString{}, !native);
+            chooseTrack(0);
+        }
+        catch (const std::exception &ex)
+        {
+            QMessageBox::warning(window, "Open failed", QString::fromUtf8(ex.what()));
+        }
+    }
+    void exportFile()
+    {
+        auto path = QFileDialog::getSaveFileName(
+            window, "Export score", d.score.title,
+            "MIDI (*.mid *.midi);;MusicXML (*.musicxml *.mxl);;Guitar Pro 5 (*.gp5);;Guitar Pro 4 (*.gp4);;Guitar "
+            "Pro 3 (*.gp3);;PDF (*.pdf);;WAV (*.wav);;MP3 (*.mp3)");
+        if (path.isEmpty())
+            return;
+        QTemporaryDir temp;
+        QFile project(temp.filePath("score.mt"));
+        if (!temp.isValid() || !project.open(QFile::WriteOnly))
+            return d.report("Unable to create temporary project.");
+        auto data = d.score.json();
+        if (project.write(data) != data.size())
+            return d.report("Unable to write temporary project.");
+        project.close();
+        try
+        {
+            auto result = convert("write", project.fileName(), path);
+            d.report(result.isEmpty() ? "Exported " + path : QString::fromUtf8(result));
+        }
+        catch (const std::exception &ex)
+        {
+            QMessageBox::warning(window, "Export failed", QString::fromUtf8(ex.what()));
+        }
+    }
+    void removeTrack(int index)
+    {
+        if (index < 0 || index >= d.score.tracks.size() || d.score.tracks.size() <= 1)
+            return;
+        const auto name = d.score.tracks.at(index).name;
+        if (QMessageBox::question(window, "Delete track",
+                                  QString("Are you sure you want to delete the track \"%1\"?").arg(name),
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        transport.stop();
+        d.change([&] {
+            d.score.tracks.removeAt(index);
+            if (d.part > index)
+                --d.part;
+            else if (d.part == index)
+            {
+                d.part = qMin(index, int(d.score.tracks.size()) - 1);
+                d.selection.clear();
+                d.tab = view.showTab(d.track());
+            }
+        });
+    }
+    void chooseTrack(int index)
+    {
+        if (index < 0)
+            return;
+        d.part = index;
+        d.string = 0;
+        staff->resizeContent();
+        neck->resizeContent();
+        auto &notes = d.track().notes;
+        d.tab = view.showTab(d.track());
+        d.selection.clear();
+        if (!notes.isEmpty())
+        {
+            auto first =
+                std::min_element(notes.begin(), notes.end(), [](auto &a, auto &b) { return a.tick < b.tick; });
+            d.select(first->id);
+        }
+        else
+            d.locate(0, d.tab ? 0 : 60, d.tab);
+        staff->focusNote();
+        roll->focusNote();
+        // Leave room ahead of the first note when a recording has a long lead-in.
+        int start = qMax(0, view.x(d.tick) - 160);
+        if (!view.page)
+            scoreArea->horizontalScrollBar()->setValue(start);
+        rollArea->horizontalScrollBar()->setValue(start);
+        rollArea->verticalScrollBar()->setValue(Canvas::row(d.pitch) - rollArea->viewport()->height() / 2);
+    }
+
+    void instrument(bool create)
+    {
+        Track t = create ? Track{} : d.track();
+        bool accepted = editTuning(window, t, transport, create);
+        studio->refreshTunings();
+        if (!accepted)
+            return;
+        d.change([&] {
+            if (create)
+            {
+                d.score.tracks.append(t);
+                d.part = d.score.tracks.size() - 1;
+                d.selection.clear();
+            }
+            else
+                d.track() = t;
+        });
+        chooseTrack(d.part);
+    }
+    void barSettings()
+    {
+        int index = d.score.barAt(d.tick);
+        auto b = d.score.bars[index];
+        QDialog dialog(window);
+        dialog.setWindowTitle("Bar " + QString::number(index + 1));
+        QFormLayout form(&dialog);
+        QSpinBox beats, bpm, ending;
+        beats.setRange(1, 32);
+        beats.setValue(b.beats);
+        bpm.setRange(0, 999);
+        bpm.setSpecialValueText("Inherit");
+        bpm.setValue(b.tempo);
+        ending.setRange(0, 2);
+        ending.setSpecialValueText("All passes");
+        ending.setValue(b.ending);
+        QComboBox unit;
+        unit.addItems({"1", "2", "4", "8", "16", "32"});
+        unit.setCurrentText(QString::number(b.unit));
+        QCheckBox begin("Repeat start"), repeat("Repeat end"), following("Apply meter to following bars");
+        begin.setChecked(b.begin);
+        repeat.setChecked(b.repeat);
+        form.addRow("Beats", &beats);
+        form.addRow("Beat unit", &unit);
+        form.addRow(&following);
+        form.addRow("Tempo", &bpm);
+        form.addRow(&begin);
+        form.addRow(&repeat);
+        form.addRow("Ending", &ending);
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form.addRow(&buttons);
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec())
+            d.change([&] {
+                d.score.bars[index] = Bar{beats.value(),  unit.currentText().toInt(), bpm.value(),
+                                          ending.value(), begin.isChecked(),          repeat.isChecked()};
+                if (following.isChecked())
+                    for (int i = index + 1; i < d.score.bars.size(); ++i)
+                    {
+                        d.score.bars[i].beats = beats.value();
+                        d.score.bars[i].unit = unit.currentText().toInt();
+                    }
+            });
+    }
+    void setupMenus()
+    {
+        auto file = window->menuBar()->addMenu("&File");
+        action(file, "New", QKeySequence::New, [this] {
+            if (confirm())
+            {
+                d.replace(Score{});
+                chooseTrack(0);
+                d.locate(0, d.track().strings() - 1, true);
+            }
+        });
+        action(file, "Open V1 result folder...", {}, [this] {
+            auto dir =
+                settings.value("results", "E:/Codex/SheetSage2/outputs/SheetSage2/LocalScore/results").toString();
+            auto path = QFileDialog::getExistingDirectory(window, "Open a V1 result folder", dir);
+            if (!path.isEmpty())
+            {
+                settings.setValue("results", QFileInfo(path).absolutePath());
+                open(path);
+            }
+        });
+        action(file, "Open or import...", QKeySequence::Open, [this] {
+            open(QFileDialog::getOpenFileName(window, "Open score", {},
+                                              "Scores (*.mt *.mid *.midi *.gp3 *.gp4 *.gp5 *.gp *.gpx *.musicxml "
+                                              "*.xml *.mxl *.json);;All files (*)"));
+        });
+        action(file, "Save", QKeySequence::Save, [this] { save(); });
+        action(file, "Save as...", QKeySequence::SaveAs, [this] { save(true); });
+        action(file, "Export...", QKeySequence("Ctrl+E"), [this] { exportFile(); });
+        action(file, "Attach original audio...", {}, [this] {
+            auto path = QFileDialog::getOpenFileName(window, "Original audio", {}, "Audio (*.wav *.mp3 *.m4a)");
+            if (!path.isEmpty())
+                d.change([&] { d.score.audio = path; });
+        });
+        action(file, "Rename score...", {}, [this] {
+            auto title = QInputDialog::getText(window, "Score", "Title", QLineEdit::Normal, d.score.title);
+            if (!title.isEmpty())
+                d.change([&] { d.score.title = title; });
+        });
+        auto edit = window->menuBar()->addMenu("&Edit");
+        action(edit, "Quantise...", {}, [this] {
+            transport.stop();
+            QDialog dialog(window);
+            dialog.setWindowTitle("Quantise MIDI");
+            QFormLayout form(&dialog);
+            QComboBox scope, grid;
+            if (!d.selection.isEmpty())
+                scope.addItem("Selected notes", true);
+            scope.addItem("Whole score", false);
+            grid.addItems({"Automatic", "Quarter", "Eighth", "16th", "32nd", "64th",
+                           "Eighth triplets", "16th triplets", "Quintuplets", "Swing to straight eighths"});
+            QSpinBox phase;
+            phase.setRange(-240, 240);
+            QCheckBox overwrite("Include manually edited notes");
+            QPlainTextEdit preview;
+            preview.setReadOnly(true);
+            preview.setMinimumSize(490, 220);
+            QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            buttons.button(QDialogButtonBox::Ok)->setText("Apply");
+            form.addRow("Scope", &scope);
+            form.addRow("Rhythm", &grid);
+            form.addRow("Beat offset (ticks)", &phase);
+            form.addRow(&overwrite);
+            form.addRow(&preview);
+            form.addRow(&buttons);
+            Score candidate;
+            auto refresh = [&] {
+                constexpr int steps[] = {0, 480, 240, 120, 60, 30, 160, 80, 96, -1};
+                candidate = d.score;
+                bool selected = scope.currentData().toBool();
+                QStringList lines;
+                int count = 0;
+                for (int i = 0; i < candidate.tracks.size(); ++i)
+                {
+                    if (selected && i != d.part)
+                        continue;
+                    auto &track = candidate.tracks[i];
+                    quantise(track, steps[grid.currentIndex()], phase.value(),
+                             selected ? d.selection : QSet<int>{}, overwrite.isChecked());
+                    for (int j = 0; j < track.notes.size(); ++j)
+                    {
+                        const auto &before = d.score.tracks[i].notes[j];
+                        const auto &after = track.notes[j];
+                        if (before.tick == after.tick && before.length == after.length)
+                            continue;
+                        if (++count <= 200)
+                            lines << QString("%1  %2    %3 + %4  ?  %5 + %6").arg(track.name)
+                                .arg(pitchName(after.pitch)).arg(before.tick).arg(before.length)
+                                .arg(after.tick).arg(after.length);
+                    }
+                }
+                lines.prepend(QString("%1 changes ? onset + duration in ticks ? showing up to 200").arg(count));
+                preview.setPlainText(lines.join('\n'));
+                buttons.button(QDialogButtonBox::Ok)->setEnabled(count > 0);
+            };
+            connect(&scope, &QComboBox::currentIndexChanged, &dialog, refresh);
+            connect(&grid, &QComboBox::currentIndexChanged, &dialog, refresh);
+            connect(&phase, &QSpinBox::valueChanged, &dialog, refresh);
+            connect(&overwrite, &QCheckBox::toggled, &dialog, refresh);
+            connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+            connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            refresh();
+            if (dialog.exec())
+                d.change([&] { d.score = candidate; }, false, true);
+        });
+        back = action(edit, "Undo", QKeySequence::Undo, [this] { d.undo(); });
+        forward = action(edit, "Redo", QKeySequence::Redo, [this] { d.undo(true); });
+        action(edit, "Cut", QKeySequence::Cut, [this] { staff->copyNotes(true); });
+        action(edit, "Copy", QKeySequence::Copy, [this] { staff->copyNotes(false); });
+        action(edit, "Paste", QKeySequence::Paste, [this] { staff->pasteNotes(); });
+        action(edit, "Select all notes", QKeySequence::SelectAll, [this] {
+            for (auto &n : d.track().notes)
+                d.selection.insert(n.id);
+            emit d.moved();
+        });
+        action(edit, "Delete notes", QKeySequence::Delete, [this] { d.erase(); });
+        action(edit, "Lock / unlock fingering", QKeySequence("L"), [this] {
+            d.editNotes([](Note &n) {
+                if (n.string >= 0)
+                    n.locked = !n.locked;
+            });
+        });
+        action(edit, "Regenerate TAB", {}, [this] { d.change([&] { d.track().optimise(); }); });
+        action(edit, "Quantise to grid", QKeySequence("Q"), [this] {
+            d.editNotes(
+                [&](Note &n) {
+                    n.tick = snap(n.start(), d.grid);
+                    n.tuplet = 0;
+                    n.length = qMax(d.grid, snap(n.duration(), d.grid));
+                    n.offset = n.gate = 0;
+                },
+                true);
+        });
+        action(edit, "Reset performance timing", {},
+               [this] { d.editNotes([](Note &n) { n.offset = n.gate = 0; }); });
+        action(edit, "Performance timing...", {}, [this] {
+            bool ok = false;
+            int offset = QInputDialog::getInt(window, "Performance", "Offset in ticks (480 per quarter)", 0, -1920,
+                                              1920, 1, &ok);
+            if (ok)
+                d.editNotes([&](Note &n) { n.offset = qMax(-n.tick, offset); });
+        });
+        action(edit, "Humanise...", {}, [this] {
+            bool ok = false;
+            int amount =
+                QInputDialog::getInt(window, "Humanise", "Maximum timing variation in ticks", 15, 0, 240, 1, &ok);
+            if (ok)
+                d.editNotes([&](Note &n) {
+                    n.offset = qMax(-n.tick, QRandomGenerator::global()->bounded(2 * amount + 1) - amount);
+                });
+        });
+        action(edit, "Velocity...", {}, [this] {
+            bool ok = false;
+            int value = QInputDialog::getInt(window, "Velocity", "MIDI velocity", 96, 1, 127, 1, &ok);
+            if (ok)
+                d.editNotes([&](Note &n) { n.velocity = value; });
+        });
+        auto track = window->menuBar()->addMenu("&Track");
+        action(track, "Add track...", {}, [this] { instrument(true); });
+        action(track, "Instrument and tuning...", {}, [this] { instrument(false); });
+        action(track, "Mute / unmute", {}, [this] { d.change([&] { d.track().mute = !d.track().mute; }); });
+        action(track, "Remove track", {}, [this] { removeTrack(d.part); });
+        auto layout = viewMenu = window->menuBar()->addMenu("&View");
+        action(layout, "Piano roll below score", {}, [this] { setMode(0); });
+        action(layout, "Piano roll tab", {}, [this] { setMode(1); });
+        action(layout, "Detached piano roll", {}, [this] { setMode(2); });
+        auto fret = fretAction =
+            action(layout, "Fretboard", QKeySequence("F"), [this] { neck->setVisible(neck->isHidden()); });
+        fret->setCheckable(true);
+        auto playback = window->menuBar()->addMenu("&Playback");
+        auto written = playback->addAction("Use written MIDI timing");
+        written->setCheckable(true);
+        connect(written, &QAction::toggled, this, [this](bool checked) {
+            transport.stop();
+            transport.written = checked;
+        });
+        play = action(playback, "Play", QKeySequence(Qt::Key_Space), [this] { transport.toggle(); });
+        action(playback, "Stop", QKeySequence(Qt::Key_Escape), [this] { transport.stop(); });
+        original = action(playback, "Original audio", {}, [] {});
+        original->setCheckable(true);
+        connect(original, &QAction::toggled, this, [this](bool value) {
+            transport.stop();
+            transport.original = value;
+        });
+    }
+    QAction *rewindAction = nullptr, *stopAction = nullptr;
+    void updateTransportIcons()
+    {
+        auto icon = [this](QStyle::StandardPixmap id) {
+            auto pixmap = window->style()->standardIcon(id).pixmap(32, 32);
+            QPainter painter(&pixmap);
+            painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+            painter.fillRect(pixmap.rect(), QColor(view.light ? "#212932" : "#e5e6e5"));
+            painter.end();
+            return QIcon(pixmap);
+        };
+        rewindAction->setIcon(icon(QStyle::SP_MediaSkipBackward));
+        play->setIcon(icon(transport.playing() ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
+        stopAction->setIcon(icon(QStyle::SP_MediaStop));
+    }
+    QString darkStyle;
+    QList<QWidget *> groups;
+    QVBoxLayout *paletteLayout = nullptr;
+    void applyTheme()
+    {
+        QString style = darkStyle;
+        if (view.light)
+        {
+            style.replace("#181818", "#f3f3f3")
+                .replace("#1f1f1f", "#ffffff")
+                .replace("#cccccc", "#222222")
+                .replace("#9d9d9d", "#525252")
+                .replace("#2b2b2b", "#dedede")
+                .replace("#383838", "#c4c4c4")
+                .replace("#252525", "#ffffff")
+                .replace("#303030", "#e4e4e4")
+                .replace("#353535", "#d7e6f5")
+                .replace("#58adff", "#005ca8")
+                .replace("#505050", "#bdbdbd");
+        }
+        window->setStyleSheet(style);
+        updateTransportIcons();
+        scoreArea->viewport()->setStyleSheet("background:white");
+        for (auto b : window->findChildren<QPushButton *>())
+        {
+            if (b->property("darkIcon").isValid())
+                b->setIcon(b->property(view.light ? "lightIcon" : "darkIcon").value<QIcon>());
+        }
+        repaintViews();
+    }
+    void setupAppearance()
+    {
+        darkStyle = window->styleSheet();
+        auto light = action(viewMenu, "Light theme", {}, [this] {
+            view.light = !view.light;
+            settings.setValue("light", view.light);
+            applyTheme();
+        });
+        light->setCheckable(true);
+        light->setChecked(view.light);
+        applyTheme();
+        auto notation = viewMenu->addMenu("Notation");
+        auto modes = new QActionGroup(notation);
+        const QStringList names{"Score + TAB", "Standard notation only", "Tablature only"};
+        for (int i = 0; i < names.size(); ++i)
+        {
+            auto modeAction = action(notation, names[i], {}, [this, i] {
+                view.mode = StaffMode(i);
+                settings.setValue("staffMode", i);
+                refresh();
+                staff->resizeContent();
+                staff->update();
+                staff->focusNote();
+                staff->setFocus();
+            });
+            modes->addAction(modeAction);
+            modeAction->setCheckable(true);
+            modeAction->setChecked(view.mode == StaffMode(i));
+        }
+        notation->addSeparator();
+        auto engraving = action(notation, "MuseScore engraving", {}, [this](bool enabled) {
+            view.museScore = enabled;
+            settings.setValue("museScore", enabled);
+            staff->resizeContent();
+            staff->update();
+            staff->focusNote();
+        });
+        engraving->setCheckable(true);
+        engraving->setEnabled(!MuseEngraving::executable().isEmpty());
+        engraving->setChecked(view.museScore);
+        auto highlight = action(viewMenu, "Highlight played beat", {}, [this](bool enabled) {
+            view.highlightBeat = enabled;
+            settings.setValue("highlightBeat", enabled);
+            staff->update();
+        });
+        highlight->setCheckable(true);
+        highlight->setChecked(view.highlightBeat);
+        auto page = action(viewMenu, "Page layout", QKeySequence("Ctrl+Shift+P"), [this] {
+            view.page = !view.page;
+            settings.setValue("page", view.page);
+            for (auto canvas : {staff, roll, lane})
+            {
+                canvas->resizeContent();
+                canvas->update();
+            }
+            staff->focusNote();
+            if (!view.page)
+                rollArea->horizontalScrollBar()->setValue(staff->linkedScroll(scoreArea->horizontalScrollBar()->value(), true));
+        });
+        page->setCheckable(true);
+        page->setChecked(view.page);
+        for (auto tool : window->findChild<QToolBar *>("transport")->actions())
+            if (tool->text() == "Page")
+            {
+                connect(tool, &QAction::triggered, page, &QAction::trigger);
+                connect(page, &QAction::toggled, tool, &QAction::setChecked);
+            }
+        auto sizes = viewMenu->addMenu("Score spacing");
+        auto option = [this, sizes](QString name, QString key, int *value, int low, int high) {
+            action(sizes, name + "...", {}, [this, name, key, value, low, high] {
+                bool ok = false;
+                int number = QInputDialog::getInt(window, "Score spacing", name, *value, low, high, 1, &ok);
+                if (ok)
+                {
+                    *value = number;
+                    settings.setValue(key, number);
+                    for (auto canvas : {staff, roll, lane})
+                    {
+                        canvas->resizeContent();
+                        canvas->update();
+                    }
+                    staff->focusNote();
+                }
+            });
+        };
+        option("Maximum measures per row", "measures", &view.measures, 1, 12);
+        option("Staff size (%)", "staffSize", &view.staffSize, 60, 135);
+        option("TAB string spacing", "tabSpacing", &view.tabSpacing, 12, 26);
+        auto custom = viewMenu->addMenu("Customise tools");
+        auto order = settings.value("groupOrder").toStringList();
+        for (auto name : order)
+            for (auto group : groups)
+                if (group->objectName() == name)
+                    paletteLayout->insertWidget(paletteLayout->count() - 1, group);
+        auto saveOrder = [this] {
+            QStringList order;
+            for (int i = 0; i < paletteLayout->count(); ++i)
+                if (auto widget = paletteLayout->itemAt(i)->widget())
+                    order << widget->objectName();
+            settings.setValue("groupOrder", order);
+        };
+        for (auto group : groups)
+        {
+            auto menu = custom->addMenu(group->objectName());
+            for (int direction : {-1, 1})
+                action(menu, direction < 0 ? "Move up" : "Move down", {}, [this, group, direction, saveOrder] {
+                    int target = qBound(0, paletteLayout->indexOf(group) + direction, int(groups.size()) - 1);
+                    paletteLayout->removeWidget(group);
+                    paletteLayout->insertWidget(target, group);
+                    saveOrder();
+                });
+            menu->addSeparator();
+            for (auto b : group->findChildren<QPushButton *>())
+            {
+                if (b->objectName() == "section")
+                    continue;
+                QString name = b->accessibleName().isEmpty() ? b->text() : b->accessibleName();
+                auto key = "tools/" + group->objectName() + "/" + name;
+                auto item = menu->addAction(name);
+                item->setCheckable(true);
+                item->setChecked(settings.value(key, true).toBool());
+                b->setVisible(item->isChecked());
+                connect(item, &QAction::toggled, b, [this, b, key](bool on) {
+                    settings.setValue(key, on);
+                    b->setVisible(on);
+                });
+            }
+        }
+        for (auto toolbar : window->findChildren<QToolBar *>())
+        {
+            if (toolbar->windowTitle().isEmpty())
+                continue;
+            auto menu = custom->addMenu(toolbar->windowTitle() + " toolbar");
+            for (auto tool : toolbar->actions())
+            {
+                if (tool->isSeparator() || tool->text().isEmpty() || tool == play || tool == back ||
+                    tool == forward)
+                    continue;
+                auto item = menu->addAction(tool->text());
+                auto key = "toolbar/" + toolbar->windowTitle() + "/" + tool->text();
+                item->setCheckable(true);
+                item->setChecked(settings.value(key, true).toBool());
+                tool->setVisible(item->isChecked());
+                connect(item, &QAction::toggled, this, [this, tool, key](bool on) {
+                    settings.setValue(key, on);
+                    tool->setVisible(on);
+                });
+            }
+        }
+    }
+    QDockWidget *navigation = nullptr;
+    QStackedWidget *pages = nullptr;
+    void setupNavigation()
+    {
+        auto rail = new QToolBar(window);
+        rail->setObjectName("activities");
+        rail->setMovable(false);
+        rail->setContextMenuPolicy(Qt::PreventContextMenu);
+        window->addToolBar(Qt::LeftToolBarArea, rail);
+        navigation = new QDockWidget(window);
+        navigation->setObjectName("navigation");
+        navigation->setAllowedAreas(Qt::LeftDockWidgetArea);
+        navigation->setFeatures(QDockWidget::DockWidgetClosable);
+        navigation->setMinimumWidth(230);
+        navigation->setMaximumWidth(480);
+        pages = new QStackedWidget;
+        navigation->setWidget(pages);
+        auto explorer = new QWidget;
+        auto layout = new QVBoxLayout(explorer);
+        layout->setContentsMargins(6, 4, 6, 4);
+        auto browse = new QPushButton("Open folder...");
+        auto tree = new QTreeView;
+        tree->setHeaderHidden(true);
+        tree->setIndentation(14);
+        tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        auto files = new QFileSystemModel(tree);
+        files->setFilter(QDir::AllDirs | QDir::Files | QDir::NoDotAndDotDot);
+        files->setNameFilters({"*.mt", "*.mid", "*.midi", "*.gp3", "*.gp4", "*.gp5", "*.gp",
+                               "*.gpx", "*.musicxml", "*.xml", "*.mxl", "*.json"});
+        files->setNameFilterDisables(false);
+        tree->setModel(files);
+        for (int i = 1; i < files->columnCount(); ++i)
+            tree->hideColumn(i);
+        auto folder = [this, files, tree](QString path) {
+            if (!QDir(path).exists() || path.isEmpty())
+                return;
+            settings.setValue("explorerRoot", path);
+            tree->setRootIndex(files->setRootPath(path));
+            tree->setToolTip(path);
+        };
+        auto path = settings.value("explorerRoot").toString();
+        folder(path.isEmpty() || !QDir(path).exists() ? QDir::homePath() : path);
+        connect(browse, &QPushButton::clicked, this, [this, files, folder] {
+            folder(QFileDialog::getExistingDirectory(window, "Project folder", files->rootPath()));
+        });
+        connect(tree, &QTreeView::activated, this, [this, files](const QModelIndex &index) {
+            if (!files->isDir(index))
+                open(files->filePath(index));
+        });
+        layout->addWidget(browse);
+        layout->addWidget(tree);
+        pages->addWidget(explorer);
+        pages->addWidget(studio->transcriptionPage);
+        auto tools = window->findChild<QDockWidget *>("tools");
+        window->removeDockWidget(tools);
+        window->addDockWidget(Qt::LeftDockWidgetArea, navigation);
+        window->splitDockWidget(navigation, tools, Qt::Horizontal);
+        tools->show();
+        navigation->hide();
+        auto activity = [rail](QString title, ushort symbol) {
+            auto button = new QToolButton;
+            button->setObjectName(title);
+            button->setToolTip(title);
+            button->setAccessibleName(title);
+            button->setText(QString(QChar(symbol)));
+            button->setFixedSize(44, 44);
+            rail->addWidget(button);
+            return button;
+        };
+        auto explorerButton = activity("Explorer", 0xe8b7);
+        auto transcribeButton = activity("Transcription", 0xe8d6);
+        for (auto button : {explorerButton, transcribeButton})
+        {
+            int index = button == explorerButton ? 0 : 1;
+            button->setCheckable(true);
+            connect(button, &QToolButton::clicked, this, [this, index, button, explorerButton, transcribeButton] {
+                if (navigation->isVisible() && pages->currentIndex() == index)
+                {
+                    navigation->hide();
+                    return;
+                }
+                pages->setCurrentIndex(index);
+                navigation->setWindowTitle(button->accessibleName());
+                explorerButton->setChecked(index == 0);
+                transcribeButton->setChecked(index == 1);
+                navigation->show();
+                navigation->raise();
+            });
+            connect(navigation, &QDockWidget::visibilityChanged, button, [this, index, button](bool visible) {
+                button->setChecked(visible && pages->currentIndex() == index);
+            });
+        }
+        auto spacer = new QWidget;
+        spacer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+        rail->addWidget(spacer);
+        auto preferences = activity("Settings", 0xe713);
+        connect(preferences, &QToolButton::clicked, this, [this, preferences] {
+            viewMenu->popup(preferences->mapToGlobal(preferences->rect().topRight()));
+        });
+        pages->setCurrentIndex(settings.value("activity", 0).toInt());
+        navigation->setWindowTitle(pages->currentIndex() == 0 ? "Explorer" : "Transcription");
+    }
+    void setupToolbars(QToolBar *midiBar)
+    {
+        auto bar = window->addToolBar("Transport");
+        bar->setObjectName("transport");
+        bar->setMovable(true);
+        bar->addWidget(new QLabel("  <b>MT</b>   "));
+        bar->addSeparator();
+        bar->setIconSize(QSize(17, 17));
+        rewindAction = bar->addAction("Start", &transport, &Transport::rewind);
+
+        bar->addAction(play);
+        stopAction = bar->addAction("Stop", &transport, &Transport::stop);
+        auto loop = bar->addAction("Loop");
+        loop->setCheckable(true);
+        connect(loop, &QAction::toggled, this, [this](bool b) { transport.loop = b; });
+        tempo->setRange(1, 999);
+        tempo->setSuffix(" bpm");
+        tempo->setKeyboardTracking(false);
+        bar->addWidget(tempo);
+        connect(tempo, &QSpinBox::valueChanged, this,
+                [this](int value) { d.change([&] { d.score.bpm = value; }); });
+        bar->addSeparator();
+        bar->addAction(back);
+        bar->addAction(forward);
+        bar->addAction("Save", this, [this] { save(); });
+
+        bar->addSeparator();
+        auto palette = new QDockWidget("Editing tools", window);
+        palette->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+        palette->setObjectName("tools");
+        palette->setMinimumWidth(166);
+        palette->setMaximumWidth(230);
+        window->addDockWidget(Qt::LeftDockWidgetArea, palette);
+        window->setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
+        viewMenu->addAction(palette->toggleViewAction());
+        bar->addAction(palette->toggleViewAction());
+        bar->addAction(fretAction);
+        auto layoutSwitch = bar->addAction("Page");
+        layoutSwitch->setCheckable(true);
+        layoutSwitch->setChecked(view.page);
+        layoutSwitch->setToolTip("Page layout / linear layout (Ctrl+Shift+P)");
+        auto showMidi = bar->addAction("MIDI");
+        showMidi->setCheckable(true);
+        showMidi->setChecked(true);
+        connect(showMidi, &QAction::triggered, this, [this](bool show) {
+            if (mode == 1)
+                tabs->setTabVisible(1, show);
+            else
+                dock->setVisible(show);
+        });
+        connect(dock, &QDockWidget::visibilityChanged, this, [this, showMidi](bool visible) {
+            if (mode != 1)
+                showMidi->setChecked(visible);
+        });
+        connect(tabs, &QTabWidget::currentChanged, this, [this, showMidi](int index) {
+            if (mode == 1)
+                showMidi->setChecked(index == 1 || tabs->isTabVisible(1));
+        });
+        auto scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        auto panel = new QWidget;
+        panel->setObjectName("palette");
+        scroll->setWidget(panel);
+        palette->setWidget(scroll);
+        auto column = paletteLayout = new QVBoxLayout(panel);
+        column->setContentsMargins(5, 2, 5, 6);
+        column->setSpacing(3);
+        auto section = [this, column](QString title) {
+            auto group = new QWidget;
+            group->setObjectName(title);
+            groups.append(group);
+            column->addWidget(group);
+            auto box = new QVBoxLayout(group);
+            box->setContentsMargins(1, 0, 1, 3);
+            box->setSpacing(1);
+            auto heading = new QPushButton;
+            heading->setObjectName("section");
+            heading->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            heading->setAccessibleName(title);
+            heading->setCheckable(true);
+            box->addWidget(heading);
+            auto body = new QWidget;
+            box->addWidget(body);
+            auto grid = new QGridLayout(body);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setSpacing(1);
+            auto key = "collapsed/" + title;
+            auto update = [heading, body, title](bool collapsed) {
+                heading->setText((collapsed ? "›  " : "⌄  ") + title.toUpper());
+                body->setVisible(!collapsed);
+            };
+            heading->setChecked(settings.value(key, false).toBool());
+            update(heading->isChecked());
+            connect(heading, &QPushButton::toggled, body, [this, key, update](bool collapsed) {
+                settings.setValue(key, collapsed);
+                update(collapsed);
+            });
+            return grid;
+        };
+        auto button = [](QGridLayout *grid, int row, int col, QString name, int span = 1) {
+            auto b = new QPushButton(name);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            b->setFixedHeight(24);
+            b->setToolTip(name);
+            grid->addWidget(b, row, col, 1, span);
+            return b;
+        };
+        auto edit = section("Edit");
+        voices->addItems({"Voice 1", "Voice 2", "Voice 3", "Voice 4"});
+        edit->addWidget(voices, 0, 0);
+        connect(voices, &QComboBox::activated, this, [this](int i) {
+            d.voice = i + 1;
+            d.editNotes([this](Note &n) { n.voice = d.voice; });
+            staff->setFocus();
+        });
+        connect(button(edit, 0, 1, "Delete"), &QPushButton::clicked, this, [this] { d.erase(); });
+        connect(button(edit, 1, 0, "Lock fret"), &QPushButton::clicked, this, [this] {
+            d.editNotes([](Note &n) {
+                if (n.string >= 0)
+                    n.locked = !n.locked;
+            });
+        });
+        connect(button(edit, 1, 1, "Auto TAB"), &QPushButton::clicked, this,
+                [this] { d.change([this] { d.track().optimise(); }); });
+        auto composition = section("Composition");
+        connect(button(composition, 0, 0, "Meter / repeats"), &QPushButton::clicked, this,
+                [this] { barSettings(); });
+        connect(button(composition, 0, 1, "+ Bar"), &QPushButton::clicked, this,
+                [this] { d.change([this] { d.score.appendBar(); }); });
+
+        auto rhythm = section("Duration");
+        auto durations = new QButtonGroup(this);
+        QStringList names{"Whole", "Half", "Quarter", "Eighth", "16th", "32nd", "64th"};
+        const int fontId = QFontDatabase::addApplicationFont(":/Leland.otf");
+        QFont music(QFontDatabase::applicationFontFamilies(fontId).value(0, "Leland"));
+        music.setPixelSize(26);
+        for (int i = 0; i < names.size(); ++i)
+        {
+            auto b = button(rhythm, i / 4, i % 4, QString());
+            b->setCheckable(true);
+            b->setToolTip(names[i] + " note");
+            b->setAccessibleName(names[i] + " note");
+            durations->addButton(b, i);
+            QIcon icon;
+            for (auto state : {QIcon::Off, QIcon::On})
+            {
+                QPixmap image(60, 54);
+                image.fill(Qt::transparent);
+                QPainter painter(&image);
+                painter.scale(2, 2);
+                painter.setFont(music);
+                painter.setPen(state == QIcon::On ? QColor("#191d21") : QColor("#f1eee6"));
+                QString glyph = QChar(i == 0 ? 0xe1d2 : 0xe1d3 + (i - 1) * 2);
+                painter.drawText(QPointF((30 - painter.fontMetrics().horizontalAdvance(glyph)) / 2., i ? 23 : 14),
+                                 glyph);
+                painter.end();
+                icon.addPixmap(image, QIcon::Normal, state);
+            }
+            QIcon darkIcon(icon.pixmap(60, 54, QIcon::Normal, QIcon::Off));
+            b->setProperty("darkIcon", darkIcon);
+            QIcon lightIcon;
+            for (auto state : {QIcon::Off, QIcon::On})
+                lightIcon.addPixmap(icon.pixmap(60, 54, QIcon::Normal, QIcon::On), QIcon::Normal, state);
+            b->setProperty("lightIcon", lightIcon);
+            b->setIcon(darkIcon);
+            b->setShortcut(QKeySequence("Alt+" + QString::number(i + 1)));
+            b->setToolTip(b->accessibleName() + "  " + b->shortcut().toString());
+            b->setIconSize(QSize(23, 21));
+        }
+        durations->button(2)->setChecked(true);
+        connect(button(rhythm, 1, 3, "Rest"), &QPushButton::clicked, this, [this] { d.erase(true); });
+        auto dot = button(rhythm, 2, 0, "Dotted", 2);
+        auto triplet = button(rhythm, 2, 2, "Triplet", 2);
+        auto tuplets = new QComboBox;
+        tuplets->setAccessibleName("Tuplet ratio");
+        tuplets->addItem("Other tuplets", 0);
+        for (int count : tupletCounts)
+            if (count != 3)
+                tuplets->addItem(QString("%1 in %2").arg(count).arg(count <= 7 ? 4 : 8), count);
+        rhythm->addWidget(tuplets, 3, 0, 1, 4);
+        dot->setCheckable(true);
+        triplet->setCheckable(true);
+        auto duration = [this, durations, dot, triplet, tuplets] {
+            int ticks = 1920 >> durations->checkedId();
+            d.tuplet = triplet->isChecked() ? 3 : tuplets->currentData().toInt();
+            d.length = dot->isChecked() ? ticks * 3 / 2 : ticks;
+            d.editNotes(
+                [this](Note &n) {
+                    n.length = d.entryLength(n.tick);
+                    n.tuplet = d.tuplet;
+                    n.gate = qMax(1 - n.length, n.gate);
+                },
+                true);
+            staff->setFocus();
+        };
+        connect(durations, &QButtonGroup::idClicked, this, duration);
+        for (auto modifier : {dot, triplet})
+            connect(modifier, &QPushButton::clicked, this, [=] {
+                (modifier == dot ? triplet : dot)->setChecked(false);
+                tuplets->setCurrentIndex(0);
+                duration();
+            });
+        connect(tuplets, &QComboBox::activated, this, [=] {
+            dot->setChecked(false);
+            triplet->setChecked(false);
+            duration();
+        });
+        for (int direction : {-1, 1})
+        {
+            auto shortcut = new QShortcut(QKeySequence(direction < 0 ? Qt::Key_Minus : Qt::Key_Plus), staff);
+            shortcut->setContext(Qt::WidgetShortcut);
+            connect(shortcut, &QShortcut::activated, staff, [durations, direction] {
+                int id = durations->checkedId() + direction;
+                if (id >= 0 && id < durations->buttons().size())
+                    durations->button(id)->click();
+            });
+        }
+
+        auto dynamics = section("Dynamics");
+        QStringList levels{"ppp", "pp", "p", "mp", "mf", "f", "ff", "fff"};
+        for (int i = 0; i < levels.size(); ++i)
+        {
+            auto b = button(dynamics, i / 4, i % 4, levels[i]);
+            int velocity = qMin(127, (i + 1) * 16);
+            b->setToolTip(QString("Velocity %1").arg(velocity));
+            connect(b, &QPushButton::clicked, this, [this, velocity] {
+                d.velocity = velocity;
+                d.editNotes([velocity](Note &n) { n.velocity = velocity; });
+            });
+            b->setCheckable(true);
+            auto update = [this, b, velocity] {
+                int current = d.velocity;
+                if (d.selection.size() == 1)
+                    if (auto note = d.track().find(*d.selection.begin()))
+                        current = note->velocity;
+                b->setChecked(current == velocity);
+            };
+            connect(&d, &Document::changed, b, update);
+            connect(&d, &Document::moved, b, update);
+            connect(b, &QPushButton::clicked, this, [this] { emit d.moved(); });
+            update();
+        }
+        auto effects = section("Effects");
+        QStringList namesFx{
+            "Hammer-on",        "Pull-off",           "Slide",    "Bend",    "Vibrato",   "Staccato",
+            "Palm mute",        "Harmonic",           "Let ring", "Clear",   "Dead note", "Ghost note",
+            "Accent",           "Heavy accent",       "Trill",    "Tapping", "Slap",      "Pop",
+            "Natural harmonic", "Artificial harmonic", "Tremolo bar", "Tremolo picking", "Grace note", "Fade in"};
+        auto effectGroup = new QButtonGroup(this);
+        effectGroup->setExclusive(false);
+        for (int i = 0; i < namesFx.size(); ++i)
+        {
+            QString name = namesFx[i];
+            const QStringList marks{"H",      "P",    "\u2197", "\u21b1",  "\u223f", "\u2022", "P.M.",
+                                    "\u25c7", "L.R.", "\u00d7", "\u00d7N", "( )",    ">",      "^",
+                                    "tr",     "T",    "S",      "Pop",     "NH",     "AH", "Bar", "///", "Gr", "<"};
+            auto b = button(effects, i / 5, i % 5, marks[i]);
+            b->setAccessibleName(name);
+            if (i < 20)
+                b->setShortcut(QKeySequence(QString(i < 10 ? "Ctrl+Alt+" : "Alt+Shift+") + QString::number((i + 1) % 10)));
+            b->setToolTip(i < 20 ? name + "  " + b->shortcut().toString() : name);
+            connect(b, &QPushButton::clicked, this, [this, name](bool checked) {
+                d.editNotes([&](Note &n) { n.technique = checked ? name : QString(); });
+            });
+            b->setCheckable(name != "Clear");
+            effectGroup->addButton(b);
+        }
+        auto updateEffects = [this, effectGroup] {
+            QSet<QString> active;
+            if (!d.selection.isEmpty())
+                for (const auto &note : std::as_const(d.track().notes))
+                    if (d.selection.contains(note.id))
+                        active.insert(note.technique);
+            for (auto button : effectGroup->buttons())
+            {
+                button->setEnabled(!d.selection.isEmpty());
+                button->setChecked(active.size() == 1 && active.contains(button->accessibleName()));
+            }
+        };
+        connect(&d, &Document::changed, this, updateEffects);
+        connect(&d, &Document::moved, this, updateEffects);
+        updateEffects();
+        auto beat = section("Beat");
+        connect(button(beat, 0, 0, "Tie"), &QPushButton::clicked, this,
+                [this] { d.editNotes([](Note &n) { n.tie = !n.tie; }); });
+        connect(button(beat, 0, 1, "Chord"), &QPushButton::clicked, this, [this] {
+            bool ok = false;
+            auto symbol = QInputDialog::getText(window, "Chord", "Chord symbol", QLineEdit::Normal,
+                                                d.score.chords.value(d.tick), &ok);
+            if (ok)
+                d.change([&] {
+                    if (symbol.isEmpty())
+                        d.score.chords.remove(d.tick);
+                    else
+                        d.score.chords[d.tick] = symbol;
+                });
+        });
+        column->addStretch();
+        auto strip = new QToolBar("Tracks");
+        strip->setObjectName("trackStrip");
+        strip->setMovable(true);
+        window->addToolBar(Qt::BottomToolBarArea, strip);
+        strip->addAction("+ Track", this, [this] { instrument(true); });
+        strip->addAction("Instrument", this, [this] { instrument(false); });
+        mute = strip->addAction("Mute", this, [this] { d.change([this] { d.track().mute = !d.track().mute; }); });
+        mute->setCheckable(true);
+        strip->addSeparator();
+        trackTabs->setObjectName("tracks");
+        trackTabs->setExpanding(false);
+        trackTabs->setUsesScrollButtons(true);
+        trackTabs->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        strip->addWidget(trackTabs);
+        connect(trackTabs, &QTabBar::currentChanged, this, &Workspace::chooseTrack);
+        connect(trackTabs, &QTabBar::tabCloseRequested, this, &Workspace::removeTrack);
+        connect(trackTabs, &QTabBar::tabBarDoubleClicked, this, [this](int index) {
+            if (index >= 0)
+                instrument(false);
+        });
+        viewMenu->addAction(strip->toggleViewAction());
+        bar->addWidget(new QLabel("   Zoom  "));
+        auto zoom = new QSlider(Qt::Horizontal);
+        zoom->setRange(45, 320);
+        zoom->setValue(view.zoom);
+        zoom->setFixedWidth(115);
+        bar->addWidget(zoom);
+        connect(zoom, &QSlider::valueChanged, this, [this](int value) {
+            view.zoom = value;
+            settings.setValue("zoom", value);
+            for (auto c : {staff, roll, lane})
+            {
+                c->resizeContent();
+                c->update();
+            }
+            staff->focusNote();
+        });
+        midiBar->addWidget(new QLabel("  Snap  "));
+        snapBox->addItems({"1/4", "1/8", "1/16", "1/32", "1/64", "1/8 triplet", "1/16 triplet"});
+        snapBox->setCurrentIndex(2);
+        midiBar->addWidget(snapBox);
+        connect(snapBox, &QComboBox::activated, this, [this](int i) {
+            constexpr int steps[]{480, 240, 120, 60, 30, 160, 80};
+            d.grid = steps[i];
+            roll->update();
+        });
+        auto free = midiBar->addAction("Free timing");
+        free->setCheckable(true);
+        connect(free, &QAction::toggled, this, [this](bool value) { d.freeTime = value; });
+        auto labels = new QComboBox;
+        labels->addItems({"String : fret", "Letter + fret", "Both"});
+        labels->setCurrentIndex(view.labels);
+        midiBar->addWidget(labels);
+        connect(labels, &QComboBox::activated, this, [this](int i) {
+            settings.setValue("labels", view.labels = i);
+            roll->update();
+        });
+        auto lanes = new QComboBox;
+        lanes->addItems({"Hide lane", "Velocity", "Pitch bend"});
+        for (int i = 0; i < 128; ++i)
+            lanes->addItem("CC " + QString::number(i));
+        lanes->setCurrentIndex(1);
+        midiBar->addWidget(lanes);
+        connect(lanes, &QComboBox::activated, this, [this](int i) {
+            view.lane = i - 3;
+            laneArea->setVisible(i);
+            lane->update();
+        });
+        midiBar->addWidget(
+            new QLabel("    Double-click to draw    /    Drag edges to resize    /    Ctrl-click to select"));
+    }
+};
+} // namespace
+
+MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
+{
+    setStyleSheet(R"(
+        QWidget { background:#181818; color:#cccccc; font:9pt 'Segoe UI'; selection-background-color:#264f78; selection-color:white; }
+        QLabel, QCheckBox, QToolButton, QStatusBar::item { background:transparent; border:none; }
+        QCheckBox::indicator { width:12px; height:12px; }
+        QCheckBox::indicator:unchecked { border:1px solid #797979; border-radius:2px; background:#252525; }
+        QCheckBox::indicator:unchecked:hover { border-color:#0078d4; }
+        QToolBar, QMenuBar, QStatusBar { padding:3px; spacing:3px; border:none; border-bottom:1px solid #2b2b2b; }
+        QToolBar#activities { padding:0; border-right:1px solid #2b2b2b; }
+        QToolBar#activities QToolButton { font:20px 'Segoe MDL2 Assets'; color:#9d9d9d; border-left:2px solid transparent; padding:0; }
+        QToolBar#activities QToolButton:checked { border-left-color:#0078d4; color:#58adff; background:#1f1f1f; }
+        QToolBar::separator { background:#383838; width:1px; margin:4px; }
+        QMainWindow::separator { width:1px; height:1px; border:2px solid #181818; background:#2b2b2b; }
+        QMainWindow::separator:hover { background:#0078d4; border-color:#0078d4; }
+        QDockWidget::title { padding:7px 9px; color:#cccccc; font-weight:600; border-bottom:1px solid #2b2b2b; }
+        QTabWidget::pane, QTreeView, QGroupBox, QPlainTextEdit#conversation { border:none; }
+        QTabBar::tab { padding:5px 12px; color:#9d9d9d; border-top:2px solid transparent; }
+        QTabBar::tab:selected { background:#1f1f1f; color:#cccccc; border-top-color:#0078d4; }
+        QGroupBox { margin-top:16px; }
+        QGroupBox::title { subcontrol-origin:margin; left:3px; }
+        QComboBox, QSpinBox, QLineEdit, QPlainTextEdit, QTextEdit, QListView, QMenu {
+            background:#252525; border:1px solid #383838; padding:3px 5px;
+        }
+        QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border-color:#0078d4; }
+        QPlainTextEdit#conversation { background:#181818; }
+        QPushButton, QToolButton { padding:4px 6px; border:none; border-radius:2px; }
+        QPushButton { background:#303030; }
+        QWidget#palette QPushButton { background:transparent; padding:1px 3px; }
+        QWidget#palette QPushButton#section { text-align:left; font:600 8pt 'Segoe UI'; padding:5px 2px; border-top:1px solid #2b2b2b; background:transparent; color:#cccccc; }
+        QWidget#palette QPushButton#section:hover { background:#353535; }
+        QToolBar#transport QToolButton:checked { color:#58adff; background:transparent; border-bottom:1px solid #0078d4; }
+        QLabel#section { font-weight:600; padding:3px 0; }
+        QMenu::item { padding:5px 18px; }
+        QPushButton:hover, QWidget#palette QPushButton:hover, QToolButton:hover, QMenuBar::item:selected,
+        QTabBar::tab:hover, QTreeView::item:hover { background:#353535; }
+        QPushButton:checked, QWidget#palette QPushButton:checked, QToolButton:checked { background:#264f78; color:white; }
+        QPushButton#send:enabled, QPushButton#createScore:enabled, QPushButton#applyScore:enabled, QMenu::item:selected { background:#0078d4; color:white; }
+        QPushButton:disabled, QToolButton:disabled, QMenu::item:disabled { color:#797979; }
+        QScrollBar { background:#1f1f1f; border:none; }
+        QScrollBar:vertical { width:11px; }
+        QScrollBar:horizontal { height:11px; }
+        QScrollBar::handle { background:#505050; min-width:20px; min-height:24px; }
+        QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }
+        QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }
+    )");
+    new Workspace(this);
 }
