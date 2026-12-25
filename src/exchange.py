@@ -351,8 +351,17 @@ def read_xml(path):
                 elif child.tag == "forward":
                     pos += duration
                 elif child.tag == "harmony" and not index:
-                    symbol = child.findtext("root/root-step", "") + child.findtext("kind", "")
-                    data["chords"].append([pos, symbol])
+                    def harmony_pitch(element):
+                        step = child.findtext(f"{element}/{element}-step", "")
+                        alter = int(float(child.findtext(f"{element}/{element}-alter", "0")))
+                        return step + ("#" * alter if alter > 0 else "b" * -alter)
+                    root = harmony_pitch("root")
+                    if root:
+                        bass = harmony_pitch("bass")
+                        kind = child.findtext("kind", "")
+                        symbol = root + kind + ("/" + bass if bass else "")
+                        offset = round(int(child.findtext("offset", "0")) * PPQ / divisions)
+                        data["chords"].append([max(0, pos + offset), symbol])
                 elif child.tag == "direction" and not index:
                     words = child.findtext("direction-type/words")
                     if words:
@@ -613,6 +622,90 @@ def read_v1(path):
     return data
 
 
+def restore_gp_fingering(path, data):
+    """Restore string information omitted by MuseScore's GP MusicXML export."""
+    if not zipfile.is_zipfile(path):
+        return
+    with zipfile.ZipFile(path) as archive:
+        name = next((name for name in archive.namelist() if name.lower().endswith("/score.gpif")), None)
+        if name is None:
+            return
+        root = ET.fromstring(archive.read(name))
+    tables = {name: {item.get("id"): item for item in root.findall(f"{name}/*")}
+              for name in ("Tracks", "Bars", "Voices", "Beats", "Notes", "Rhythms")}
+    track_ids = root.findtext("MasterTrack/Tracks", "").split()
+    if len(track_ids) != len(data["tracks"]) or any(i not in tables["Tracks"] for i in track_ids):
+        return
+    durations = {"Whole": 1920, "Half": 960, "Quarter": 480, "Eighth": 240,
+                 "16th": 120, "32nd": 60, "64th": 30, "128th": 15, "256th": Fraction(15, 2)}
+    staff_index = 0
+    for track_id, track in zip(track_ids, data["tracks"]):
+        source = tables["Tracks"][track_id]
+        staves = source.findall("Staves/Staff")
+        index = staff_index
+        staff_index += len(staves)
+        if len(staves) != 1 or track["drums"]:
+            continue
+        props = {p.get("name"): p for p in staves[0].findall("Properties/Property")}
+        tuning = props.get("Tuning")
+        if tuning is None:
+            continue
+        pitches = list(reversed([int(p) for p in tuning.findtext("Pitches", "").split()]))
+        if not 1 <= len(pitches) <= 12:
+            continue
+        capo_prop = props.get("CapoFret")
+        capo = int(capo_prop.findtext("Fret", "0")) if capo_prop is not None else 0
+        if not 0 <= capo <= 24 or any(not 0 <= pitch <= 127 for pitch in pitches):
+            continue
+        positions = defaultdict(deque)
+        clock = 0
+        for master in root.findall("MasterBars/MasterBar"):
+            bar_ids = master.findtext("Bars", "").split()
+            bar = tables["Bars"].get(bar_ids[index]) if index < len(bar_ids) else None
+            if bar is not None:
+                for voice_id in bar.findtext("Voices", "").split():
+                    voice = tables["Voices"].get(voice_id)
+                    if voice is None:
+                        continue
+                    tick = Fraction(clock)
+                    for beat_id in voice.findtext("Beats", "").split():
+                        beat = tables["Beats"][beat_id]
+                        for note_id in beat.findtext("Notes", "").split():
+                            note = tables["Notes"][note_id]
+                            string = note.findtext("Properties/Property[@name='String']/String")
+                            fret = note.findtext("Properties/Property[@name='Fret']/Fret")
+                            if string is None or fret is None:
+                                continue
+                            s = len(pitches) - 1 - int(string)
+                            f = int(fret)
+                            if 0 <= s < len(pitches) and 0 <= f <= 36:
+                                positions[round(tick), pitches[s] + capo + f].append((s, f))
+                        rhythm = tables["Rhythms"][beat.find("Rhythm").get("ref")]
+                        value = durations.get(rhythm.findtext("NoteValue"))
+                        if value is None:
+                            break
+                        length = Fraction(value)
+                        dot = rhythm.find("AugmentationDot")
+                        if dot is not None:
+                            count = int(dot.get("count", "1"))
+                            length *= Fraction(2) - Fraction(1, 2**count)
+                        tuplet = rhythm.find("PrimaryTuplet")
+                        if tuplet is not None:
+                            length *= Fraction(int(tuplet.get("den")), int(tuplet.get("num")))
+                        tick += length
+            beats, unit = map(int, master.findtext("Time", "4/4").split("/"))
+            clock += beats * 4 * PPQ // unit
+        track.update(guitar=True, tuning=pitches, capo=capo)
+        for note in track["notes"]:
+            matches = positions[note["tick"], note["pitch"]]
+            if matches:
+                string, fret = matches.popleft()
+                note.update(string=string, locked=True)
+                track["high"] = max(track.get("high", 24), fret)
+            elif note.get("string", -1) >= 0:
+                note["string"] = -1
+
+
 def read(path):
     ext = path.suffix.lower()
     if path.is_dir() or ext == ".json":
@@ -625,7 +718,10 @@ def read(path):
         with tempfile.TemporaryDirectory() as folder:
             xml = Path(folder)/"converted.musicxml"
             muse(path, xml)
-            return read_xml(xml)
+            data = read_xml(xml)
+            if ext == ".gp":
+                restore_gp_fingering(path, data)
+            return data
     if ext in (".xml", ".musicxml", ".mxl"):
         return read_xml(path)
     raise ValueError("Unsupported file type.")

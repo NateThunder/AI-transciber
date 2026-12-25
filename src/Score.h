@@ -109,6 +109,7 @@ struct Span
 };
 QVector<Span> timeline(const Score &score, int from = 0);
 QString pitchName(int midi, bool flats = false);
+QString chordSymbol(const QString &name);
 int snap(int tick, int step);
 // Grid 0 infers subdivisions, -1 writes swung pairs as straight eighths.
 void quantise(Track &track, int grid = 0, int phase = 0, const QSet<int> &ids = {}, bool overwrite = false);

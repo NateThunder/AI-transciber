@@ -9,6 +9,10 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
     if (midiOutOpen(&output, MIDI_MAPPER, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR)
         device = output;
     player.setAudioOutput(&audio);
+    beatClick.setSource(QUrl("qrc:/click.wav"));
+    accentClick.setSource(QUrl("qrc:/click-accent.wav"));
+    beatClick.setVolume(0.45);
+    accentClick.setVolume(0.65);
     timer.setTimerType(Qt::PreciseTimer);
     timer.setInterval(5);
     preview.setSingleShot(true);
@@ -16,20 +20,39 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
     connect(&preview, &QTimer::timeout, this, &Transport::silence);
     connect(&d, &Document::changed, this, &Transport::stop);
     connect(&d, &Document::moved, this, &Transport::stop);
-    connect(&d, &Document::preview, this, [this](int pitch) {
-        audition(pitch, d.track().program);
+    connect(&d, &Document::preview, this, [this](int pitch, int velocity) {
+        audition(pitch, d.track().program, velocity, d.track().drums);
     });
     connect(&player, &QMediaPlayer::errorOccurred, this, [this] {
         stop();
         d.report(player.errorString());
     });
 }
-void Transport::audition(int pitch, int program)
+void Transport::audition(int pitch, int program, int velocity, bool drums)
 {
-    silence();
-    send(0xc0 | (program << 8));
-    send(0x90 | (pitch << 8) | (90 << 16));
-    preview.start(330);
+    if (playing())
+        stop();
+    if (!device)
+    {
+        HMIDIOUT output{};
+        if (midiOutOpen(&output, MIDI_MAPPER, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
+        {
+            d.report("Cannot preview note. MIDI output unavailable.");
+            return;
+        }
+        device = output;
+    }
+    if (preview.isActive())
+        silence();
+    auto output = static_cast<HMIDIOUT>(device);
+    const int channel = drums ? 9 : 0;
+    if ((!drums && midiOutShortMsg(output, 0xc0 | (program << 8)) != MMSYSERR_NOERROR) ||
+        midiOutShortMsg(output, 0x90 | channel | (pitch << 8) | (velocity << 16)) != MMSYSERR_NOERROR)
+    {
+        d.report("MIDI output failed to play the preview.");
+        return;
+    }
+    preview.start(500);
 }
 Transport::~Transport()
 {
@@ -49,6 +72,8 @@ void Transport::silence()
 }
 void Transport::stop()
 {
+    beatClick.stop();
+    accentClick.stop();
     timer.stop();
     preview.stop();
     player.stop();
@@ -100,6 +125,17 @@ void Transport::toggle()
     if (spans.isEmpty())
         return;
     cursor = section = 0;
+    clicks.clear();
+    clickCursor = 0;
+    for (const auto &span : spans)
+    {
+        const int bar = d.score.barAt(span.first);
+        const int start = d.score.boundaries[bar];
+        const int beat = quarter * 4 / d.score.bars[bar].unit;
+        for (int tick = start; tick < span.last; tick += beat)
+            if (tick >= span.first)
+                clicks.append({span.ms + (tick - span.first) * 60000. / (quarter * span.bpm), tick == start});
+    }
     if (original)
     {
         player.setSource(QUrl::fromLocalFile(d.score.audio));
@@ -166,7 +202,7 @@ void Transport::schedule()
         for (int i = 0; i < notes.size(); ++i)
         {
             auto &n = notes[i];
-            int key = n.voice * 128 + n.pitch;
+            int key = (n.voice * 128 + n.pitch) * (maxStrings + 1) + n.string + 1;
             int prior = tied.value(key, -1);
             if (prior >= 0 && notes[prior].tick + notes[prior].length == n.tick)
             {
@@ -324,6 +360,12 @@ void Transport::dispatch(double ms)
 void Transport::advance()
 {
     auto ms = elapsed.elapsed();
+    while (clickCursor < clicks.size() && clicks[clickCursor].first <= ms)
+    {
+        const auto click = clicks[clickCursor++];
+        if (metronome && ms - click.first < 100)
+            (click.second ? accentClick : beatClick).play();
+    }
     while (section < spans.size() && ms >= spans[section].until)
         ++section;
     if (section >= spans.size())

@@ -101,6 +101,8 @@ int rowPitch(int y)
     return qBound(0, 127 - y / 18, 127);
 }
 QVector<Note> clipboard;
+QVector<QVector<Note>> trackClipboard;
+int clipboardStart = 0;
 } // namespace
 
 Canvas::Canvas(Document &doc, Display &display, View type) : d(doc), v(display), kind(type)
@@ -109,11 +111,6 @@ Canvas::Canvas(Document &doc, Display &display, View type) : d(doc), v(display),
     {
         engraving = new MuseEngraving(this);
         connect(engraving, &MuseEngraving::updated, this, [this] {
-            if (drag != None)
-            {
-                pendingLayout = true;
-                return;
-            }
             resizeContent();
             update();
             focusNote();
@@ -124,6 +121,7 @@ Canvas::Canvas(Document &doc, Display &display, View type) : d(doc), v(display),
     setMouseTracking(true);
     setAttribute(Qt::WA_OpaquePaintEvent);
     connect(&d, &Document::changed, this, [this] {
+        digits.invalidate();
         rangeAnchor = rangeEnd = -1;
         resizeContent();
         update();
@@ -138,34 +136,39 @@ Canvas::Canvas(Document &doc, Display &display, View type) : d(doc), v(display),
 }
 bool Canvas::engraved() const
 {
-    return engraving && !pendingLayout && engraving->ready();
+    return engraving && v.showScore(d.track()) && engraving->ready();
 }
 double Canvas::staffScale() const
 {
-    return v.staffSize / 100. * (engraved() && v.page ? v.zoom / 100. : 1.);
+    return v.staffSize / 100. * (v.showScore(d.track()) && v.page ? v.zoom / 100. : 1.);
 }
 int Canvas::pitchY(int pitch) const
 {
     return noteY(pitch, d.track().flats) + (engraved() && !d.track().guitar ? 42 : 0);
 }
-int Canvas::tabTop() const
+int Canvas::tabTop(int index) const
 {
-    return v.showScore(d.track()) ? qMax(base + 42, lowEdge + 32) : 105;
+    return v.showScore(d.track()) ? qMax(base + 42, lowEdges[index] + 32) : 105;
 }
-int Canvas::staffBottom() const
+int Canvas::staffBottom(int index) const
 {
     if (!v.showTab(d.track()))
-        return qMax(base + 12, lowEdge + 10);
-    return tabTop() + (d.track().strings() - 1) * v.tabSpacing;
+        return qMax(base + 12, lowEdges[index] + 10);
+    return tabTop(index) + (d.track().strings() - 1) * v.tabSpacing;
 }
-int Canvas::rowHeight() const
+int Canvas::rowHeight(int index) const
 {
-    return qCeil((topInset + staffBottom() + (v.showScore(d.track()) ? 24 : 54)) * staffScale());
+    return qCeil((topInset + staffBottom(index) + (v.showScore(d.track()) ? 24 : 54)) * staffScale());
+}
+int Canvas::rowAtY(int y) const
+{
+    auto next = std::upper_bound(rowOffsets.begin(), rowOffsets.end(), y);
+    return qBound(0, int(next - rowOffsets.begin()) - 1, int(systemStarts.size()) - 1);
 }
 void Canvas::layoutStaff()
 {
     rhythm.rebuild(d.score, d.track());
-    if (v.museScore && v.viewportWidth > 0 && v.showScore(d.track()) && !d.track().drums && !rhythm.notes.isEmpty())
+    if (v.viewportWidth > 0 && v.showScore(d.track()))
     {
         int width = qRound(v.viewportWidth * 10000. / (v.staffSize * v.zoom)) - 70;
         if (v.page)
@@ -179,27 +182,29 @@ void Canvas::layoutStaff()
     else
         engraving->reset();
     topInset = 0;
-    lowEdge = base;
     if (v.showScore(d.track()))
         for (const auto &note : std::as_const(rhythm.notes))
         {
             int y = pitchY(note.pitch);
             topInset = qMax(topInset, 55 - y);
-            lowEdge = qMax(lowEdge, y);
         }
     systemStarts = {0};
     columns.clear();
+    headerAccidentals.clear();
     if (engraved())
     {
         systemStarts = engraving->starts();
         return;
     }
+    if (v.showScore(d.track()))
+        for (const auto &note : std::as_const(rhythm.notes))
+            if (pitchName(note.pitch).contains('#'))
+                headerAccidentals[note.tick] += 11;
     if (!v.page)
         return;
 
     // TuxGuitar's duration widths in screen pixels, scaled with staff size and zoom.
     const double factor = v.staffSize / 67. * v.zoom / 100.;
-    const double available = qMax(230, v.viewportWidth - qRound(181 * v.staffSize / 100.) - 24);
     QMap<int, int> padding;
     for (int tick : std::as_const(rhythm.beats))
         padding[tick];
@@ -217,7 +222,7 @@ void Canvas::layoutStaff()
     {
         int start = d.score.boundaries[bar], end = d.score.boundaries[bar + 1];
         auto first = padding.lowerBound(start);
-        bool empty = rhythm.rests.contains(start) && std::next(first).key() >= end;
+        bool empty = rhythm.rests.contains(start) && (std::next(first) == padding.end() || std::next(first).key() >= end);
         padding[start];
         if (!empty)
             for (int t = start + quarter; t < end; t += quarter)
@@ -239,6 +244,7 @@ void Canvas::layoutStaff()
             x += space * factor;
         }
         x += (empty ? 10 : 26) * factor;
+        const double available = qMax(230, v.viewportWidth - staffOrigin(systemStarts.last()) - 24);
         if (start > systemStarts.last() && (x - columns.value(systemStarts.last()) > available ||
                                            bar - d.score.barAt(systemStarts.last()) >= v.measures))
             systemStarts.append(start);
@@ -274,19 +280,26 @@ double Canvas::rowScale(int index) const
     if (!v.page)
         return 1;
     double natural = column(rowEnd(index)) - column(rowStart(index));
-    double stretch = qMax(1., (v.viewportWidth - qRound(181 * v.staffSize / 100.) - 24.) / qMax(1., natural));
+    double stretch = qMax(1., (v.viewportWidth - staffOrigin(rowStart(index)) - 24.) / qMax(1., natural));
     return rowEnd(index) == d.score.end() ? qMin(stretch, 1.35) : stretch;
+}
+int Canvas::staffOrigin(int start) const
+{
+    const int minimum = v.page ? qRound(181 * v.staffSize / 100.) : v.origin();
+    // Clef, stacked meter and accidental columns are painted in scaled staff coordinates.
+    const int header = qCeil((181 + headerAccidentals.value(start)) * staffScale());
+    return qMax(minimum, header);
 }
 int Canvas::staffX(int tick, int index) const
 {
     if (engraved())
         return qRound(engraving->x(tick, index) * staffScale());
-    int origin = v.page ? qRound(181 * v.staffSize / 100.) : v.origin();
+    int origin = staffOrigin(rowStart(index));
     return origin + qRound((column(tick) - column(rowStart(index))) * rowScale(index));
 }
 QPoint Canvas::scorePoint(QPoint pt) const
 {
-    int index = qBound(0, pt.y() / rowHeight(), rowIndex(d.score.end() - 1));
+    int index = rowAtY(pt.y());
     int low = rowStart(index), high = rowEnd(index) - 1;
     while (low < high)
     {
@@ -296,11 +309,11 @@ QPoint Canvas::scorePoint(QPoint pt) const
         else
             high = mid;
     }
-    return {low, qRound((pt.y() - index * rowHeight()) / staffScale()) - topInset};
+    return {low, qRound((pt.y() - rowOffsets[index]) / staffScale()) - topInset};
 }
 int Canvas::staffTick(QPoint point) const
 {
-    int index = qBound(0, point.y() / rowHeight(), int(systemStarts.size()) - 1);
+    int index = rowAtY(point.y());
     int tick = scorePoint(point).x();
     auto next = std::lower_bound(rhythm.beats.cbegin(), rhythm.beats.cend(), tick);
     int nearest = *next;
@@ -338,8 +351,23 @@ void Canvas::resizeContent()
         int w = qMax(v.viewportWidth, 380);
         for (int i = 0; i < rows; ++i)
             w = qMax(w, 24 + staffX(rowEnd(i), i));
-        setFixedSize(w, rows * rowHeight());
+        lowEdges.fill(base, rows);
+        if (v.showScore(d.track()))
+            for (const auto &note : std::as_const(rhythm.notes))
+            {
+                int &edge = lowEdges[rowIndex(note.tick)];
+                edge = qMax(edge, pitchY(note.pitch));
+            }
+        rowOffsets = {0};
+        for (int i = 0; i < rows; ++i)
+            rowOffsets.append(rowOffsets.last() + rowHeight(i));
+        setFixedSize(w, rowOffsets.last());
         return;
+    }
+    if (kind == View::Roll)
+    {
+        dragNotes.clear();
+        layoutUnisons(d.track().notes);
     }
     setFixedSize(qMax(380, v.x(d.score.end()) + 36), kind == View::Roll   ? 128 * 18
                                                      : kind == View::Lane ? 86
@@ -347,7 +375,9 @@ void Canvas::resizeContent()
 }
 int Canvas::linkedScroll(int offset, bool fromStaff) const
 {
-    if (v.page || !engraved() || offset == 0)
+    if (v.page || offset == 0)
+        return offset;
+    if (!engraved())
         return offset;
     const int anchor = v.origin();
     if (fromStaff)
@@ -363,24 +393,67 @@ void Canvas::focusNote()
         int i = rowIndex(tick);
         if (kind == View::Staff)
         {
-            int y = rowHeight() / 2;
-            int margin = rowHeight() / 2;
-            if (rowHeight() > area->viewport()->height())
+            int y = rowHeight(i) / 2;
+            int margin = rowHeight(i) / 2;
+            if (rowHeight(i) > area->viewport()->height())
             {
-                int cursorY = d.tab ? tabTop() + v.tabSpacing * d.string : pitchY(d.pitch);
+                int cursorY = d.tab ? tabTop(i) + v.tabSpacing * d.string : pitchY(d.pitch);
                 y = qRound((topInset + cursorY) * staffScale());
                 margin = 25;
             }
-            area->ensureVisible(staffX(tick, i), i * rowHeight() + y, 65, margin);
+            area->ensureVisible(staffX(tick, i), rowOffsets[i] + y, 65, margin);
         }
         else
             area->ensureVisible(v.x(tick), row(d.pitch) + 9, 80, 50);
     }
 }
 
+void Canvas::layoutUnisons(const QVector<Note> &source)
+{
+    unisonRows.clear();
+    if (!d.track().guitar)
+        return;
+    QHash<int, QVector<const Note *>> pitches;
+    for (const auto &note : source)
+        if (note.string >= 0)
+            pitches[note.pitch].append(&note);
+    for (auto &notes : pitches)
+    {
+        std::stable_sort(notes.begin(), notes.end(), [](auto a, auto b) { return a->start() < b->start(); });
+        QVector<int> ends;
+        int first = 0;
+        auto finish = [&](int limit) {
+            if (ends.size() > 1)
+                for (int i = first; i < limit; ++i)
+                    unisonRows[notes[i]->id].second = int(ends.size());
+            else if (first < limit)
+                unisonRows.remove(notes[first]->id);
+            first = limit;
+            ends.clear();
+        };
+        for (int i = 0; i < notes.size(); ++i)
+        {
+            const Note &n = *notes[i];
+            if (std::all_of(ends.begin(), ends.end(), [&](int end) { return end <= n.start(); }))
+                finish(i);
+            int lane = 0;
+            while (lane < ends.size() && ends[lane] > n.start())
+                ++lane;
+            if (lane == ends.size())
+                ends.append(0);
+            ends[lane] = n.start() + n.duration();
+            unisonRows.insert(n.id, {lane, 1});
+        }
+        finish(int(notes.size()));
+    }
+}
+
 QRect Canvas::box(const Note &n) const
 {
-    return {v.x(n.start()), row(n.pitch) + 1, qMax(4, qRound(n.duration() * v.scale()) - 1), 16};
+    const auto [lane, count] = unisonRows.value(n.id, {0, 1});
+    int top = lane * 17 / count;
+    int height = qMax(1, (lane + 1) * 17 / count - top - 1);
+    return {v.x(n.start()), row(n.pitch) + 1 + top, qMax(4, qRound(n.duration() * v.scale()) - 1), height};
 }
 QString Canvas::label(const Note &n) const
 {
@@ -413,13 +486,13 @@ void Canvas::paintEvent(QPaintEvent *e)
     }
     if (kind == View::Staff)
     {
-        for (int i = area.top() / rowHeight(); i <= qMin(area.bottom() / rowHeight(), rowIndex(d.score.end() - 1));
+        for (int i = rowAtY(area.top()); i <= rowAtY(area.bottom());
              ++i)
         {
             p.save();
-            p.translate(0, i * rowHeight());
+            p.translate(0, rowOffsets[i]);
             p.scale(staffScale(), staffScale());
-            p.setClipRect(0, 0, qCeil(width() / staffScale()), qCeil(rowHeight() / staffScale()));
+            p.setClipRect(0, 0, qCeil(width() / staffScale()), qCeil(rowHeight(i) / staffScale()));
             p.translate(0, topInset);
             staff(p, area, i);
             p.restore();
@@ -447,8 +520,8 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         return qRound(staffX(tick, index) / staffScale());
     };
     const bool score = v.showScore(d.track()), tab = v.showTab(d.track());
-    const int bottom = staffBottom();
-    const int top = score ? base - 48 : tabTop();
+    const int bottom = staffBottom(index);
+    const int top = score ? base - 48 : tabTop(index);
     const int cursor = v.playhead;
     const int active = cursor >= 0 && cursor < d.score.end() ? rhythm.beatAt(cursor) : -1;
     // Selection edges and caret geometry follow TuxGuitar's TGMeasureImpl and Caret (2b52b5f8).
@@ -503,15 +576,15 @@ void Canvas::staff(QPainter &p, QRect area, int index)
     const int right = engraved() ? engraving->barX(d.score.barAt(end - 1) + 1, index)
                                  : qCeil(width() / staffScale()) - 10;
     if (engraved())
-        engraving->draw(p, index, top, tab ? tabTop() - 18 : bottom + 14);
-    p.setPen(QPen(QColor("#d5d5d5"), 0));
+        engraving->draw(p, index, top, tab ? tabTop(index) - 18 : bottom + 14);
+    p.setPen(QPen(QColor("#757575"), 0));
     p.setRenderHint(QPainter::Antialiasing, false);
     if (score && !engraved())
         for (int i = 0; i < 5; ++i)
             p.drawLine(margin, base - 12 * i, right, base - 12 * i);
     if (tab)
         for (int s = 0; s < d.track().strings(); ++s)
-            p.drawLine(margin, tabTop() + v.tabSpacing * s, right, tabTop() + v.tabSpacing * s);
+            p.drawLine(margin, tabTop(index) + v.tabSpacing * s, right, tabTop(index) + v.tabSpacing * s);
     p.setRenderHint(QPainter::Antialiasing);
     p.setPen(Qt::black);
     if (score && !engraved())
@@ -519,7 +592,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
     else if (!score)
     {
         p.setFont(QFont("Segoe UI", 11, QFont::Bold));
-        text(p, 68, (tabTop() + bottom) / 2, "TAB");
+        text(p, 68, (tabTop(index) + bottom) / 2, "TAB");
     }
     if (!index)
     {
@@ -541,7 +614,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (score && !engraved())
             segment(base - 48, base);
         if (tab)
-            segment(tabTop(), bottom);
+            segment(tabTop(index), bottom);
         p.restore();
     };
     struct Stem
@@ -714,7 +787,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
             if (score && !engraved())
                 dots(base - 24);
             if (tab)
-                dots((tabTop() + bottom) / 2);
+                dots((tabTop(index) + bottom) / 2);
             p.restore();
         };
         if (bar.begin)
@@ -736,14 +809,14 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (bar.tempo && i > 0)
             name += "  " + QString::number(bar.tempo) + " bpm";
         p.setPen(QColor("#a32b2b"));
-        p.drawText(left, top - 5, name);
+        p.drawText(left, tick == start ? top - 16 : top - 5, name);
         p.setPen(ink);
-        int meterY = score ? base - 24 : (tabTop() + bottom) / 2;
+        int meterY = score ? base - 24 : (tabTop(index) + bottom) / 2;
         if (!engraved() && (tick == start || bar.beats != d.score.bars[i - 1].beats || bar.unit != d.score.bars[i - 1].unit))
         {
             p.setFont(QFont("Georgia", 15, QFont::Bold));
             if (tick != start)
-                p.drawText(left + 6, 76, QString("%1/%2").arg(bar.beats).arg(bar.unit));
+                p.drawText(left + 6, top - 18, QString("%1/%2").arg(bar.beats).arg(bar.unit));
             else
             {
                 if (bar.beats < 10 && bar.unit < 10)
@@ -897,12 +970,12 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (!n.technique.isEmpty())
         {
             p.setFont(small);
-            int markY = tab ? tabTop() - 17 : qMin(base - 68, stem.highest - 44);
+            int markY = tab ? tabTop(index) - 17 : qMin(base - 68, stem.highest - 44);
             paintTechnique(p, n, x, markY, xpos(n.tick + n.length), rhythm.nextPitch.value(n.id, n.pitch));
         }
         if (tab && n.string >= 0)
         {
-            int ty = tabTop() + n.string * v.tabSpacing;
+            int ty = tabTop(index) + n.string * v.tabSpacing;
             p.setFont(number);
             auto fret = QString::number(d.track().fret(n.pitch, n.string));
             if (n.technique == "Dead note")
@@ -915,10 +988,10 @@ void Canvas::staff(QPainter &p, QRect area, int index)
             p.fillRect(QRect(x - half, ty - 7, 2 * half, 14), playing    ? QColor("#ffe1ae")
                                                               : selected ? QColor("#cae6ff")
                                                                          : paper);
-            if (n.tie)
+            if (v.tabTies && n.tie)
                 p.drawArc(QRect(x, ty, tieWidth, 12), 180 * 16, 180 * 16);
             text(p, x, ty, fret);
-            if (n.locked)
+            if (v.tabLocks && n.locked)
             {
                 p.setBrush(color);
                 p.drawEllipse(QPoint(x + 10, ty - 6), 2, 2);
@@ -933,7 +1006,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (d.tab && tab)
         {
             int radius = qMax(9, v.tabSpacing - 3);
-            int y = tabTop() + v.tabSpacing * d.string;
+            int y = tabTop(index) + v.tabSpacing * d.string;
             p.setBrush(QColor(30, 80, 120, 20));
             p.drawRoundedRect(QRect(x - radius, y - radius, radius * 2, radius * 2), 3, 3);
         }
@@ -962,7 +1035,7 @@ void Canvas::piano(QPainter &p, QRect area)
         p.setPen(QColor("#d5dbde"));
         text(p, 54, y + 8, pitchName(pitch, d.track().flats));
     }
-    int step = qMax(60, d.grid);
+    int step = d.grid;
     for (int t = v.time(area.left()) / step * step; t <= v.time(area.right()); t += step)
     {
         p.setPen(QColor(v.light ? (t % quarter ? "#cfd8de" : "#9eabb5") : (t % quarter ? "#373737" : "#505050")));
@@ -976,24 +1049,26 @@ void Canvas::piano(QPainter &p, QRect area)
         p.setPen(QColor("#84909b"));
         p.drawLine(x, area.top(), x, area.bottom());
     }
-    for (auto n : std::as_const(d.track().notes))
+    const auto &visibleNotes = dragNotes.isEmpty() ? d.track().notes : dragNotes;
+    for (const auto &n : visibleNotes)
     {
+        if (erased.contains(n.id))
+            continue;
         bool selected = d.selection.contains(n.id);
-        if (selected && (drag == Move || drag == Left || drag == Right))
-            shift(n);
         auto rect = box(n);
         if (!rect.intersects(area))
             continue;
         p.setPen(Qt::NoPen);
         bool playing = v.midiPlayback ? v.sounding.contains(n.id)
                                       : v.playhead >= n.start() && v.playhead < n.start() + n.duration();
-        p.setBrush(playing ? QColor("#ffc565") : selected ? accent : n.string < 0 && d.track().guitar ? QColor("#e7988d") : noteBlue);
+        p.setBrush(playing ? QColor("#ffc565") : selected ? accent :
+                   unisonRows.value(n.id).first > 0 ? QColor("#70d995") : n.string < 0 && d.track().guitar ? QColor("#e7988d") : noteBlue);
         p.drawRoundedRect(rect, 3, 3);
         p.setPen(QColor("#182026"));
         QString s = label(n);
-        if (rect.width() >= p.fontMetrics().horizontalAdvance(s) + 6)
+        if (rect.height() >= 14 && rect.width() >= p.fontMetrics().horizontalAdvance(s) + 6)
             p.drawText(rect.adjusted(4, 0, 0, 0), Qt::AlignVCenter, s);
-        if (n.locked && rect.width() > 40)
+        if (n.locked && rect.height() >= 14 && rect.width() > 40)
         {
             p.setBrush(QColor("#263333"));
             p.drawRect(rect.right() - 10, rect.top() + 7, 6, 5);
@@ -1001,6 +1076,8 @@ void Canvas::piano(QPainter &p, QRect area)
             p.drawRoundedRect(rect.right() - 9, rect.top() + 3, 4, 6, 2, 2);
         }
     }
+    if (drawingNote)
+        p.fillRect(box(drawnNote), accent);
     if (drag == Select)
     {
         p.setPen(noteBlue);
@@ -1071,7 +1148,7 @@ Note *Canvas::hit(QPoint pt)
 {
     if (kind == View::Staff)
     {
-        int index = qBound(0, pt.y() / rowHeight(), rowIndex(d.score.end() - 1));
+        int index = rowAtY(pt.y());
         int y = scorePoint(pt).y();
         int best = 1000, id = 0;
         for (const auto &n : std::as_const(rhythm.notes))
@@ -1083,7 +1160,7 @@ Note *Canvas::hit(QPoint pt)
                 continue;
             int dy = v.showScore(d.track()) ? qAbs(pitchY(n.pitch) - y) : 1000;
             if (v.showTab(d.track()) && n.string >= 0)
-                dy = qMin(dy, qAbs(tabTop() + v.tabSpacing * n.string - y));
+                dy = qMin(dy, qAbs(tabTop(index) + v.tabSpacing * n.string - y));
             int distance = dx * dx + dy * dy;
             if (dy <= 7 && distance < best)
             {
@@ -1107,7 +1184,7 @@ void Canvas::laneEdit(QPoint pt, bool remove)
         for (auto &n : d.track().notes)
         {
             int dx = qAbs(v.x(n.start()) - pt.x());
-            if (dx < closest)
+            if (dx < closest || (dx == closest && id && d.selection.contains(n.id)))
             {
                 id = n.id;
                 closest = dx;
@@ -1131,12 +1208,96 @@ void Canvas::laneEdit(QPoint pt, bool remove)
         });
     }
 }
+QIcon Canvas::pencilIcon()
+{
+    QPixmap pixmap(24, 24);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(Qt::black, 1));
+    painter.setBrush(QColor("#ffce75"));
+    painter.drawPolygon(QPolygon({{2,21},{5,13},{17,1},{23,7},{11,19}}));
+    painter.setBrush(Qt::white);
+    painter.drawPolygon(QPolygon({{2,21},{5,13},{11,19}}));
+    return QIcon(pixmap);
+}
+
+void Canvas::setDrawMode(bool enabled)
+{
+    drawMode = enabled;
+    setCursor(enabled ? QCursor(pencilIcon().pixmap(24, 24), 2, 21) : QCursor(Qt::ArrowCursor));
+    setToolTip({});
+}
+
+void Canvas::strokeTo(QPoint point)
+{
+    if (drag == Draw)
+    {
+        const int first = qMin(d.score.end() - 1, v.time(anchor.x())) / d.grid * d.grid;
+        const int last = qMin(d.score.end() - 1, v.time(point.x())) / d.grid * d.grid;
+        drawnNote = Note{0, qMin(first, last), qAbs(last - first) + d.grid,
+                         rowPitch(anchor.y()), -1, d.voice, d.velocity};
+        if (!drawingNote)
+            emit d.preview(drawnNote.pitch, d.velocity);
+        drawingNote = true;
+        current = point;
+        update();
+        return;
+    }
+    // Interpolate between pointer events so fast strokes do not skip grid cells.
+    const QPoint delta = point - current;
+    const int steps = qMax(1, qMax(qAbs(delta.x()), qAbs(delta.y())) / 3);
+    for (int i = 1; i <= steps; ++i)
+    {
+        const QPoint pos = current + delta * (double(i) / steps);
+        if (!rect().contains(pos) || pos.x() < v.origin())
+            continue;
+        if (drag == Erase)
+        {
+            if (auto note = hit(pos))
+                erased.insert(note->id);
+            continue;
+        }
+    }
+    current = point;
+    update();
+}
+
+void Canvas::finishStroke()
+{
+    drag = None;
+    if (!erased.isEmpty())
+    {
+        d.change([&] {
+            d.track().notes.removeIf([&](const Note &note) { return erased.contains(note.id); });
+            d.selection.clear();
+        });
+    }
+    else if (drawingNote)
+        d.editRoll([&] { d.add(drawnNote); });
+    drawingNote = false;
+    erased.clear();
+    update();
+}
+
 void Canvas::mousePressEvent(QMouseEvent *e)
 {
     digits.invalidate();
     anchor = current = e->pos();
     bool extend = e->modifiers() & Qt::ControlModifier;
     drag = None;
+    drawingNote = false;
+    erased.clear();
+    if (kind == View::Roll && drawMode && !extend &&
+        (e->button() == Qt::LeftButton || e->button() == Qt::RightButton))
+    {
+        if (anchor.x() < v.origin())
+            return;
+        drag = e->button() == Qt::RightButton || hit(anchor) ? Erase : Draw;
+        previewPitch = -1;
+        strokeTo(anchor);
+        return;
+    }
     if (kind == View::Lane)
     {
         laneEdit(anchor, e->button() == Qt::RightButton);
@@ -1176,7 +1337,7 @@ void Canvas::mousePressEvent(QMouseEvent *e)
     }
     if (kind == View::Staff)
     {
-        d.tab = v.showTab(d.track()) && (!v.showScore(d.track()) || scorePoint(anchor).y() > tabTop() - 12);
+        d.tab = v.showTab(d.track()) && (!v.showScore(d.track()) || scorePoint(anchor).y() > tabTop(rowAtY(anchor.y())) - 12);
         if (e->button() == Qt::LeftButton && !extend)
         {
             drag = Select;
@@ -1201,6 +1362,9 @@ void Canvas::mousePressEvent(QMouseEvent *e)
         if (kind == View::Roll && d.selection.contains(id))
         {
             grabbed = id;
+            previewPitch = n->pitch;
+            if (e->button() == Qt::LeftButton)
+                emit d.preview(previewPitch, n->velocity);
             int edge = qMin(4, rect.width() / 3);
             drag = anchor.x() - rect.left() < edge ? Left : rect.right() - anchor.x() < edge ? Right : Move;
         }
@@ -1210,7 +1374,7 @@ void Canvas::mousePressEvent(QMouseEvent *e)
     {
         auto pt = scorePoint(anchor);
         int tick = staffTick(anchor);
-        d.locate(tick, d.tab ? qRound(double(pt.y() - tabTop()) / v.tabSpacing) : midiAt(pt.y() - (engraved() && !d.track().guitar ? 42 : 0)), d.tab);
+        d.locate(tick, d.tab ? qRound(double(pt.y() - tabTop(rowAtY(anchor.y()))) / v.tabSpacing) : midiAt(pt.y() - (engraved() && !d.track().guitar ? 42 : 0)), d.tab);
     }
     else
     {
@@ -1224,10 +1388,15 @@ void Canvas::mousePressEvent(QMouseEvent *e)
 }
 void Canvas::mouseDoubleClickEvent(QMouseEvent *e)
 {
+    if (kind == View::Roll && drawMode)
+    {
+        mousePressEvent(e);
+        return;
+    }
     if (kind != View::Roll && kind != View::Staff)
         return;
     drag = None;
-    if (hit(e->pos()))
+    if (e->button() != Qt::LeftButton || (kind == View::Staff && hit(e->pos())))
         return;
     if (kind == View::Staff)
     {
@@ -1237,18 +1406,36 @@ void Canvas::mouseDoubleClickEvent(QMouseEvent *e)
     }
     int start = cursorTime(e->pos().x());
     int tick = snap(start, d.grid);
-    d.change([&] {
-        Note n{0, tick, d.entryLength(tick), rowPitch(e->pos().y()), -1, d.voice};
+    auto target = hit(e->pos());
+    int targetString = target ? target->string : -1;
+    if (!target && d.track().guitar)
+    {
+        int earliest = start + d.entryLength(tick);
+        for (const auto &note : std::as_const(d.track().notes))
+            if (note.pitch == rowPitch(e->pos().y()) && note.start() < earliest &&
+                note.start() + note.duration() > start && note.string >= 0)
+            {
+                targetString = note.string;
+                earliest = note.start();
+            }
+    }
+    d.editRoll([&] {
+        Note n{0, tick, d.entryLength(tick), rowPitch(e->pos().y()), targetString, d.voice};
         n.tuplet = d.tuplet;
         n.offset = start - tick;
         d.add(n);
-        d.optimiseSelection();
-        d.string = qMax(0, d.track().notes.last().string);
     });
-    emit d.preview(d.pitch);
+    emit d.preview(d.pitch, d.velocity);
 }
 void Canvas::mouseMoveEvent(QMouseEvent *e)
 {
+    if (drag == Draw || drag == Erase)
+    {
+        strokeTo(e->pos());
+        return;
+    }
+    if (drawMode && drag == None)
+        return;
     current = e->pos();
     if (kind == View::Staff && drag == Select && (current - anchor).manhattanLength() > 4)
     {
@@ -1261,6 +1448,32 @@ void Canvas::mouseMoveEvent(QMouseEvent *e)
     }
     if (drag != None)
     {
+        if (kind == View::Roll && (drag == Move || drag == Left || drag == Right))
+        {
+            // Recompute from the original notes so reversing the drag restores covered material.
+            Track preview = d.track();
+            if (current != anchor)
+            {
+                shiftSelection(preview);
+                int nextId = d.score.nextId;
+                d.overwriteRoll(preview, nextId);
+            }
+            dragNotes = std::move(preview.notes);
+            layoutUnisons(dragNotes);
+        }
+        if (kind == View::Roll && drag == Move && e->buttons().testFlag(Qt::LeftButton))
+        {
+            if (auto note = d.track().find(grabbed))
+            {
+                Note moved = *note;
+                shift(moved);
+                if (moved.pitch != previewPitch)
+                {
+                    previewPitch = moved.pitch;
+                    emit d.preview(moved.pitch, moved.velocity);
+                }
+            }
+        }
         update();
         return;
     }
@@ -1288,6 +1501,13 @@ void Canvas::mouseMoveEvent(QMouseEvent *e)
         setCursor(qMin(current.x() - rect.left(), rect.right() - current.x()) < 4 ? Qt::SizeHorCursor
                                                                                   : Qt::SizeAllCursor);
 }
+void Canvas::shiftSelection(Track &track) const
+{
+    for (auto &note : track.notes)
+        if (d.selection.contains(note.id))
+            shift(note);
+}
+
 void Canvas::shift(Note &n) const
 {
     int delta = snap(qRound((current.x() - anchor.x()) / v.scale()), d.freeTime ? 1 : d.grid);
@@ -1318,6 +1538,12 @@ void Canvas::shift(Note &n) const
 }
 void Canvas::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (drag == Draw || drag == Erase)
+    {
+        strokeTo(e->pos());
+        finishStroke();
+        return;
+    }
     current = e->pos();
     if (kind == View::Staff && drag == Select)
     {
@@ -1334,21 +1560,21 @@ void Canvas::mouseReleaseEvent(QMouseEvent *e)
     }
     else if (drag != None && drag != Select && current != anchor)
     {
-        d.editNotes([&](Note &n) { shift(n); }, true);
+        d.editRoll([&] { shiftSelection(d.track()); });
         if (auto n = d.track().find(grabbed))
-            emit d.preview(n->pitch);
+            emit d.preview(n->pitch, n->velocity);
+    }
+    if (!dragNotes.isEmpty())
+    {
+        dragNotes.clear();
+        layoutUnisons(d.track().notes);
     }
     drag = None;
-    if (pendingLayout)
-    {
-        pendingLayout = false;
-        resizeContent();
-        focusNote();
-    }
     update();
 }
 void Canvas::copyNotes(bool cut)
 {
+    trackClipboard.clear();
     clipboard.clear();
     for (auto n : d.track().notes)
         if (d.selection.contains(n.id))
@@ -1358,6 +1584,26 @@ void Canvas::copyNotes(bool cut)
 }
 void Canvas::pasteNotes()
 {
+    if (!trackClipboard.isEmpty())
+    {
+        if (trackClipboard.size() > d.score.tracks.size())
+            return d.report("The destination has too few tracks.");
+        d.change([&] {
+            d.selection.clear();
+            for (int i = 0; i < trackClipboard.size(); ++i)
+                for (auto n : trackClipboard[i])
+                {
+                    n.id = d.score.nextId++;
+                    n.tick += d.tick - clipboardStart;
+                    n.offset = qMax(n.offset, -n.tick);
+                    n.sourceTick = -1;
+                    d.score.tracks[i].notes.append(n);
+                    if (i == d.part)
+                        d.selection.insert(n.id);
+                }
+        });
+        return;
+    }
     if (clipboard.isEmpty())
         return;
     int first = clipboard.first().tick;
@@ -1376,9 +1622,236 @@ void Canvas::pasteNotes()
         d.optimiseSelection();
     });
 }
+void Canvas::moveString(int step)
+{
+    digits.invalidate();
+    d.moveString(step);
+    focusNote();
+}
+
 void Canvas::keyPressEvent(QKeyEvent *e)
 {
     int key = e->key(), digit = key - Qt::Key_0;
+    const auto mods = e->modifiers() & ~Qt::KeypadModifier;
+    const bool vertical = key == Qt::Key_Up || key == Qt::Key_Down;
+    const bool horizontal = key == Qt::Key_Left || key == Qt::Key_Right;
+    const int step = key == Qt::Key_Up || key == Qt::Key_Left ? -1 : 1;
+    if (digit < 0 || digit > 9 || mods)
+        digits.invalidate();
+    if (vertical && (mods == Qt::AltModifier || mods == (Qt::AltModifier | Qt::ShiftModifier)
+                     || mods == (Qt::AltModifier | Qt::ControlModifier)))
+    {
+        if (mods == Qt::AltModifier)
+            return moveString(step);
+        const auto &track = d.track();
+        auto targetPitch = [&](const Note &n) {
+            if (mods & Qt::ControlModifier)
+                return midiAt(noteY(n.pitch, track.flats) + 6 * step);
+            return n.pitch - step;
+        };
+        for (const auto &n : track.notes)
+        {
+            if (!d.selection.contains(n.id))
+                continue;
+            int pitch = targetPitch(n);
+            if (pitch < 0 || pitch > 127 || (track.guitar && !track.fits(pitch, n.string)))
+                return d.report("Outside the playable range.");
+        }
+        d.editNotes([&](Note &n) { n.pitch = targetPitch(n); });
+        focusNote();
+        return;
+    }
+    if (kind == View::Staff)
+    {
+        if (mods == (Qt::ControlModifier | Qt::ShiftModifier) && (key == Qt::Key_C || key == Qt::Key_X))
+        {
+            int first = d.tick, last = d.tick;
+            for (const auto &n : std::as_const(d.track().notes))
+                if (d.selection.contains(n.id))
+                {
+                    first = qMin(first, n.tick);
+                    last = qMax(last, n.tick);
+                }
+            int end = rhythm.adjacent(last, 1, d.entryLength(last), d.score.end());
+            clipboard.clear();
+            clipboardStart = first;
+            trackClipboard = QVector<QVector<Note>>(d.score.tracks.size());
+            auto selected = [&](const Note &n) { return n.tick >= first && n.tick < end; };
+            for (int i = 0; i < d.score.tracks.size(); ++i)
+                for (const auto &n : std::as_const(d.score.tracks[i].notes))
+                    if (selected(n))
+                        trackClipboard[i].append(n);
+            if (key == Qt::Key_X)
+                d.change([&] {
+                    for (auto &track : d.score.tracks)
+                        track.notes.removeIf(selected);
+                    d.selection.clear();
+                });
+            return;
+        }
+        if ((mods == Qt::ControlModifier && key == Qt::Key_Insert) ||
+            (mods == Qt::ShiftModifier && key == Qt::Key_Delete))
+        {
+            const bool insert = key == Qt::Key_Insert;
+            int start = d.tick, last = d.tick;
+            if (!insert)
+                for (const auto &n : std::as_const(d.track().notes))
+                    if (d.selection.contains(n.id))
+                    {
+                        start = qMin(start, n.tick);
+                        last = qMax(last, n.tick);
+                    }
+            int end = rhythm.adjacent(last, 1, d.entryLength(last), d.score.end());
+            int delta = insert ? d.entryLength(start) : start - end;
+            d.change([&] {
+                auto &notes = d.track().notes;
+                if (!insert)
+                    notes.removeIf([&](const Note &n) {
+                        return n.voice == d.voice && n.tick >= start && n.tick < end;
+                    });
+                for (auto &n : notes)
+                    if (n.voice == d.voice && n.tick >= start)
+                    {
+                        n.tick += delta;
+                        n.offset = qMax(-n.tick, n.offset);
+                        if (n.sourceTick >= 0)
+                            n.sourceTick = qMax(0, n.sourceTick + delta);
+                    }
+                d.tick = start;
+                d.selection.clear();
+            });
+            return;
+        }
+        if ((!mods && key == Qt::Key_Insert) || (mods == Qt::ControlModifier && key == Qt::Key_Delete))
+        {
+            const bool insert = key == Qt::Key_Insert;
+            int index = d.score.barAt(d.tick);
+            int start = d.score.boundaries[index];
+            auto meter = d.score.bars[index];
+            int length = meter.length();
+            d.change([&] {
+                auto inBar = [&](int tick) { return tick >= start && tick < start + length; };
+                auto shift = [&](int tick) { return tick < start ? tick : tick + (insert ? length : -length); };
+                for (auto &track : d.score.tracks)
+                {
+                    if (!insert)
+                    {
+                        track.notes.removeIf([&](const Note &n) { return inBar(n.tick); });
+                        track.controls.removeIf([&](const Control &c) { return inBar(c.tick); });
+                    }
+                    for (auto &n : track.notes)
+                    {
+                        int delta = shift(n.tick) - n.tick;
+                        n.tick += delta;
+                        n.offset = qMax(n.offset, -n.tick);
+                        if (n.sourceTick >= 0)
+                            n.sourceTick = qMax(0, n.sourceTick + delta);
+                    }
+                    for (auto &c : track.controls)
+                        c.tick = shift(c.tick);
+                }
+                QMap<int, QString> chords;
+                for (auto it = d.score.chords.cbegin(); it != d.score.chords.cend(); ++it)
+                    if (insert || !inBar(it.key()))
+                        chords.insert(shift(it.key()), it.value());
+                d.score.chords = chords;
+                if (insert)
+                    d.score.bars.insert(index, Bar{meter.beats, meter.unit});
+                else if (d.score.bars.size() > 1)
+                    d.score.bars.removeAt(index);
+                d.selection.clear();
+                d.tick = !insert && index == d.score.bars.size() ? d.score.boundaries[index - 1] : start;
+            });
+            return;
+        }
+        if (!mods && key == Qt::Key_C && d.tick > 0)
+        {
+            int previous = rhythm.adjacent(d.tick, -1, d.entryLength(d.tick), d.score.end());
+            QVector<Note> copies;
+            for (auto n : std::as_const(d.track().notes))
+                if (n.tick == previous && n.voice == d.voice)
+                {
+                    n.tick = d.tick;
+                    n.sourceTick = -1;
+                    copies.append(n);
+                }
+            if (!copies.isEmpty())
+                d.change([&] {
+                    d.track().notes.removeIf([&](const Note &n) { return n.tick == d.tick && n.voice == d.voice; });
+                    d.selection.clear();
+                    for (auto n : copies)
+                    {
+                        n.id = d.score.nextId++;
+                        d.track().notes.append(n);
+                        d.selection.insert(n.id);
+                    }
+                });
+            return;
+        }
+        if (vertical && mods == Qt::ShiftModifier)
+            return selectThrough(d.tick);
+        if ((mods == Qt::ControlModifier || mods == (Qt::ControlModifier | Qt::ShiftModifier))
+            && (horizontal || key == Qt::Key_Home || key == Qt::Key_End))
+        {
+            int last = int(d.score.bars.size()) - 1;
+            int bar = horizontal ? qBound(0, d.score.barAt(d.tick) + step, last)
+                                 : (key == Qt::Key_Home ? 0 : last);
+            int t = d.score.boundaries[bar];
+            if (mods & Qt::ShiftModifier)
+                selectThrough(key == Qt::Key_End ? rhythm.beatAt(d.score.end() - 1) : t);
+            else
+                d.locate(t, d.tab ? d.string : d.pitch, d.tab);
+            return focusNote();
+        }
+        if (horizontal && mods == Qt::AltModifier)
+        {
+            int t = rhythm.adjacent(d.tick, step, d.entryLength(d.tick), d.score.end());
+            if (t >= 0 && t < d.score.end())
+                d.locate(t, d.tab ? d.string : d.pitch, d.tab);
+            return focusNote();
+        }
+        if (digit >= 1 && digit <= 4 && (mods == Qt::ControlModifier || mods == Qt::AltModifier))
+        {
+            d.voice = digit;
+            if (mods == Qt::AltModifier)
+                d.editNotes([&](Note &n) { n.voice = digit; });
+            else
+                d.locate(d.tick, d.tab ? d.string : d.pitch, d.tab);
+            emit d.moved();
+            return;
+        }
+        if (!mods && (key == Qt::Key_Return || key == Qt::Key_Enter))
+        {
+            if (d.selection.isEmpty())
+                d.enter(0, d.tab ? d.string : -1);
+            return;
+        }
+        if (!mods && (key == Qt::Key_BracketLeft || key == Qt::Key_BracketRight))
+        {
+            d.change([&] {
+                auto &bar = d.score.bars[d.score.barAt(d.tick)];
+                bool &flag = key == Qt::Key_BracketLeft ? bar.begin : bar.repeat;
+                flag = !flag;
+            });
+            return;
+        }
+        if (mods == Qt::ShiftModifier && (key == Qt::Key_L || key == Qt::Key_P))
+        {
+            d.change([&] {
+                for (auto &n : d.track().notes)
+                    if (n.tick == d.tick && n.voice == d.voice)
+                    {
+                        if (key == Qt::Key_L)
+                            n.tie = !n.tie;
+                        else
+                            n.technique = n.technique == "Palm mute" ? "" : "Palm mute";
+                    }
+            });
+            return;
+        }
+    }
+    if (mods & Qt::AltModifier)
+        return e->ignore();
     if (e->modifiers() & Qt::ControlModifier)
     {
         e->ignore();
@@ -1391,8 +1864,11 @@ void Canvas::keyPressEvent(QKeyEvent *e)
     }
     else if (kind == View::Roll && !d.selection.isEmpty() && key >= Qt::Key_Left && key <= Qt::Key_Down)
     {
-        d.editNotes(
-            [&](Note &n) {
+        d.editRoll([&] {
+            for (auto &n : d.track().notes)
+            {
+                if (!d.selection.contains(n.id))
+                    continue;
                 if (key == Qt::Key_Left || key == Qt::Key_Right)
                 {
                     n.tick = qMax(0, n.tick + (key == Qt::Key_Left ? -d.grid : d.grid));
@@ -1400,8 +1876,8 @@ void Canvas::keyPressEvent(QKeyEvent *e)
                 }
                 else
                     n.pitch = qBound(0, n.pitch + (key == Qt::Key_Up ? 1 : -1), 127);
-            },
-            true);
+            }
+        });
         focusNote();
     }
     else if (key == Qt::Key_Tab || key == Qt::Key_Backtab)
@@ -1446,18 +1922,16 @@ void Canvas::keyPressEvent(QKeyEvent *e)
     }
     else if (digit >= 0 && digit <= 9 && d.tab && d.track().guitar)
     {
-        int combined = firstDigit * 10 + digit;
-        bool merge = digits.isValid() && digits.elapsed() < 550 && combined <= d.track().high;
-        int before = d.track().notes.size();
-        auto old = d.selection.isEmpty() ? nullptr : d.track().find(*d.selection.begin());
-        bool changed = !old || old->pitch != d.track().openPitch(d.string) + digit || !old->locked;
-        d.enter(merge ? combined : digit, d.string, merge && digitChanged);
+        const int combined = firstDigit * 10 + digit;
+        const bool merge = digits.isValid() && digits.elapsed() < 1500 && combined <= d.track().high;
+        const int before = d.editRevision();
         digits.invalidate();
-        if (!merge && digit >= 1 && digit <= 3)
+        d.enter(merge ? combined : digit, d.string, merge && digitChanged);
+        if (!merge && digit > 0 && digit * 10 <= d.track().high)
         {
             firstDigit = digit;
+            digitChanged = d.editRevision() != before;
             digits.start();
-            digitChanged = changed || before != d.track().notes.size();
         }
     }
     else if (digit >= 0 && digit <= 9 && !d.tab)

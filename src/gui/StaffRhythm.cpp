@@ -1,3 +1,4 @@
+#include <set>
 #include "StaffRhythm.h"
 
 namespace mt
@@ -34,6 +35,9 @@ void StaffRhythm::rebuild(const Score &score, const Track &track)
     beats.clear();
     nextPitch.clear();
     splitIds.clear();
+    std::set<std::tuple<int, int, int, int>> attacks;
+    for (const auto &n : track.notes)
+        attacks.insert({n.tick, n.voice, n.pitch, n.string});
     // Split sustained notes for engraving only. Every fragment selects the same MT note.
     for (const auto &source : track.notes)
     {
@@ -41,6 +45,7 @@ void StaffRhythm::rebuild(const Score &score, const Track &track)
         for (int tick = source.tick; tick < end;)
         {
             Note fragment = source;
+            fragment.tie = source.tie && attacks.contains({end, source.voice, source.pitch, source.string});
             fragment.tick = tick;
             fragment.length = qMin(end, score.boundaries[score.barAt(tick) + 1]) - tick;
             if (tick + fragment.length < end)

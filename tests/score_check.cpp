@@ -12,6 +12,60 @@ using namespace mt;
     } while (false)
 int main()
 {
+    CHECK(chordSymbol("G major 7") == "Gmaj7");
+    CHECK(chordSymbol("Bbminor-seventh/F") == "Bbm7/F");
+    CHECK(chordSymbol("D:dominant") == "D7");
+    CHECK(chordSymbol("F#major") == "F#");
+    CHECK(chordSymbol("C half-diminished") == "Cm7b5");
+    CHECK(chordSymbol("GM7") == "Gmaj7");
+    CHECK(chordSymbol("Gm7") == "Gm7");
+    CHECK(chordSymbol("A minor passage") == "A minor passage");
+    {
+        Score score;
+        score.chords.insert(0, "Gmajor-seventh");
+        CHECK(Score::parse(score.json()).chords.value(0) == "Gmaj7");
+    }
+    {
+        Document tab;
+        auto &notes = tab.track().notes;
+        notes = {Note{1, 240, 240, 69, 1}, Note{2, 0, 720, 65, 2}, Note{3, 480, 240, 69, 0}};
+        notes[1].locked = true;
+        notes[1].tie = true;
+        tab.score.rebuild();
+        tab.select(1);
+        const Score original = tab.score;
+        tab.moveString(1);
+        CHECK(tab.string == 2 && tab.pitch == 69 && tab.track().fret(69, 2) == 14);
+        CHECK(tab.track().notes.size() == 4 && tab.track().find(1)->locked);
+        CHECK(tab.track().find(2)->length == 240 && !tab.track().find(2)->tie);
+        CHECK(tab.track().find(4)->tick == 480 && tab.track().find(4)->length == 240 && tab.track().find(4)->tie);
+        CHECK(*tab.track().find(3) == original.tracks.first().notes.last());
+        const Score split = tab.score;
+        tab.undo();
+        CHECK(tab.score == original && tab.string == 1);
+        tab.undo(true);
+        CHECK(tab.score == split);
+        tab.undo();
+        tab.locate(0, 2, true);
+        tab.moveString(-1);
+        CHECK(tab.string == 1 && tab.track().notes.size() == 2 && !tab.track().find(1));
+        tab.undo();
+        CHECK(tab.score == original);
+    }
+    Score written;
+    auto &parts = written.tracks[0].notes;
+    parts = {Note{1, 1440, 240, 64, 0}, Note{2, 1680, 240, 64, 0}, Note{3, 1920, 480, 64, 0},
+             Note{4, 2400, 240, 64, 0}, Note{5, 1680, 480, 64, 1}};
+    parts[0].tie = parts[1].tie = true;
+    parts[0].offset = 5;
+    parts[2].gate = -10;
+    written.rebuild();
+    auto loaded = Score::parse(written.json());
+    auto &sustainedTrack = loaded.tracks[0];
+    CHECK(sustainedTrack.notes.size() == 3);
+    CHECK(sustainedTrack.find(1)->length == 960 && sustainedTrack.find(1)->duration() == 945 && !sustainedTrack.find(1)->tie);
+    CHECK(sustainedTrack.find(4)->tick == 2400 && sustainedTrack.find(5)->string == 1);
+    CHECK(Score::parse(loaded.json()) == loaded);
     Track performance;
     performance.notes = {Note{1, 317, 157}, Note{2, 803, 160}};
     quantise(performance);

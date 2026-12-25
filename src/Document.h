@@ -18,6 +18,7 @@ class Document : public QObject
     {
         return score.tracks[part];
     }
+    int editRevision() const { return revision; }
     bool dirty() const
     {
         return revision != saved;
@@ -39,6 +40,9 @@ class Document : public QObject
     void enter(int fret, int requested, bool merge = false);
     void editNotes(const std::function<void(Note &)> &action, bool optimise = false);
     void change(const std::function<void()> &action, bool merge = false, bool automatic = false);
+    void overwriteRoll(Track &partTrack, int &nextId) const;
+    void moveString(int step);
+    void editRoll(const std::function<void()> &action);
     void optimiseSelection();
     void add(Note note);
     void report(QString message)
@@ -49,9 +53,10 @@ class Document : public QObject
     void changed();
     void moved();
     void warning(QString);
-    void preview(int pitch);
+    void preview(int pitch, int velocity = 90);
 
   private:
+    void overwriteNotes(Track &partTrack, int &nextId, bool byString) const;
     struct State
     {
         Score score;

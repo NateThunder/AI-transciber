@@ -1,4 +1,7 @@
 /build*/
+/.netlify/
+/src/web/node_modules/
+/site/demo/
 /out/
 /.qtcreator/
 /.vs/

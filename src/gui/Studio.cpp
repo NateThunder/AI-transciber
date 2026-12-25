@@ -275,7 +275,9 @@ QWidget *Studio::transcriber()
     connect(&worker, &QProcess::readyReadStandardOutput, this, [this] { readOutput(); });
     connect(&worker, &QProcess::readyReadStandardError, this,
             [this] { log->appendPlainText(QString::fromUtf8(worker.readAllStandardError()).trimmed()); });
-    connect(&worker, &QProcess::finished, this, &Studio::finish);
+    connect(&worker, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exitStatus) {
+        finish(exitStatus == QProcess::NormalExit ? code : 1);
+    });
     connect(&worker, &QProcess::errorOccurred, this, [this](auto error) {
         if (error == QProcess::FailedToStart)
         {
@@ -508,6 +510,8 @@ void Studio::finish(int code)
     else
         showResults();
     setBusy(false);
+    if (!cancelling && !code && results->count() > 0)
+        emit openScore(results->currentData().toString());
 }
 void Studio::showResults()
 {
