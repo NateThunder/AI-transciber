@@ -15,6 +15,43 @@ int snap(int tick, int step)
     return step > 1 ? qRound(double(tick) / step) * step : tick;
 }
 
+QString chordSymbol(const QString &name)
+{
+    static const QRegularExpression chord(R"(^\s*([A-G][#b♯♭]?)[\s:]*([^/]*?)(?:\s*/\s*([A-G][#b♯♭]?))?\s*$)");
+    const auto match = chord.match(name);
+    if (!match.hasMatch())
+        return name;
+    QString quality = match.captured(2).trimmed();
+    static const QRegularExpression separators("[ -]+");
+    const QString key = QString(quality).toLower().remove(separators);
+    static const QHash<QString, QString> suffixes{
+        {"major", ""}, {"maj", ""}, {"minor", "m"}, {"min", "m"},
+        {"major7", "maj7"}, {"majorseventh", "maj7"}, {"maj7", "maj7"},
+        {"minor7", "m7"}, {"minorseventh", "m7"}, {"min7", "m7"},
+        {"dominant", "7"}, {"dominant7", "7"}, {"dominantseventh", "7"},
+        {"diminished", "dim"}, {"diminished7", "dim7"}, {"diminishedseventh", "dim7"},
+        {"augmented", "aug"}, {"augmented7", "aug7"}, {"augmentedseventh", "aug7"},
+        {"halfdiminished", "m7b5"}, {"halfdiminished7", "m7b5"},
+        {"majorminor", "mMaj7"}, {"minormajor7", "mMaj7"},
+        {"major6", "6"}, {"majorsixth", "6"}, {"minor6", "m6"}, {"minorsixth", "m6"},
+        {"major9", "maj9"}, {"majorninth", "maj9"}, {"minor9", "m9"}, {"minorninth", "m9"},
+        {"dominant9", "9"}, {"dominantninth", "9"},
+        {"major11", "maj11"}, {"major11th", "maj11"}, {"majoreleventh", "maj11"},
+        {"minor11", "m11"}, {"minoreleventh", "m11"}, {"dominant11", "11"}, {"dominant11th", "11"},
+        {"major13", "maj13"}, {"majorthirteenth", "maj13"},
+        {"minor13", "m13"}, {"minorthirteenth", "m13"}, {"dominant13", "13"}, {"dominant13th", "13"},
+        {"suspended2", "sus2"}, {"suspendedsecond", "sus2"},
+        {"suspended4", "sus4"}, {"suspendedfourth", "sus4"}, {"power", "5"}
+    };
+    if (quality == "M7" || quality == "M9" || quality == "M11" || quality == "M13")
+        quality = "maj" + quality.mid(1);
+    else if (suffixes.contains(key))
+        quality = suffixes.value(key);
+    else if (!quality.isEmpty() && !QRegularExpression(R"(^(?:(?:maj|mMaj|m|dim|aug|sus|add|no|M|°|ø|Δ|\+)?\d*(?:[#b♯♭+-]\d+|add\d+|sus[24]|no\d+|\([#b♯♭+\-\d, ]+\))*)$)").match(quality).hasMatch())
+        return name;
+    return match.captured(1) + quality + (match.captured(3).isEmpty() ? QString() : "/" + match.captured(3));
+}
+
 void quantise(Track &track, int grid, int phase, const QSet<int> &ids, bool overwrite)
 {
     QHash<int, int> patterns;
@@ -205,6 +242,8 @@ void Score::appendBar()
 
 void Score::rebuild()
 {
+    for (auto &symbol : chords)
+        symbol = chordSymbol(symbol);
     boundaries = {0};
     for (auto &bar : bars)
         boundaries.append(end() + bar.length());

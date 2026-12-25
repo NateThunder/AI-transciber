@@ -351,8 +351,17 @@ def read_xml(path):
                 elif child.tag == "forward":
                     pos += duration
                 elif child.tag == "harmony" and not index:
-                    symbol = child.findtext("root/root-step", "") + child.findtext("kind", "")
-                    data["chords"].append([pos, symbol])
+                    def harmony_pitch(element):
+                        step = child.findtext(f"{element}/{element}-step", "")
+                        alter = int(float(child.findtext(f"{element}/{element}-alter", "0")))
+                        return step + ("#" * alter if alter > 0 else "b" * -alter)
+                    root = harmony_pitch("root")
+                    if root:
+                        bass = harmony_pitch("bass")
+                        kind = child.findtext("kind", "")
+                        symbol = root + kind + ("/" + bass if bass else "")
+                        offset = round(int(child.findtext("offset", "0")) * PPQ / divisions)
+                        data["chords"].append([max(0, pos + offset), symbol])
                 elif child.tag == "direction" and not index:
                     words = child.findtext("direction-type/words")
                     if words:

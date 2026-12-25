@@ -1,5 +1,13 @@
 # Agent instructions
 
+## Browser demo
+
+- Maintain one C++20 and Qt Widgets codebase with Windows and Qt WebAssembly targets. Share the score model, editing commands, score and TAB canvas and piano roll. Show the resizable piano roll below the score in the demo.
+- Use the single-threaded Qt WebAssembly kit with its matching Emscripten version. Keep Windows MIDI, MuseScore subprocesses, Python and local transcription in the desktop target. Use the built-in notation renderer, Web Audio and browser file APIs for the demo.
+- Keep the demo free and account-free. Support the built-in study, local project downloads and reopening, MIDI import and export, editing and playback. Keep user files on the device.
+- Build and test the demo in a browser before publishing it under /demo/ alongside the Windows download on Netlify.
+- From an activated Emscripten 5.0.5 shell, configure with the Qt 6.12 wasm_singlethread kit's `qt-cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release` and set QT_HOST_PATH to the desktop Qt kit. Run `cmake --build build-web`, `npm ci --prefix src/web` and `./src/web/package.ps1` from the repository root. Serve `site` over HTTP for local testing. Publish the assembled directory with `netlify deploy --dir site --no-build --prod`.
+
 ## Desktop application updates
 
 - After every change affecting MT Application, build the latest Release version and run the relevant regression tests.

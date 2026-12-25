@@ -190,17 +190,21 @@ void Canvas::layoutStaff()
         }
     systemStarts = {0};
     columns.clear();
+    headerAccidentals.clear();
     if (engraved())
     {
         systemStarts = engraving->starts();
         return;
     }
+    if (v.showScore(d.track()))
+        for (const auto &note : std::as_const(rhythm.notes))
+            if (pitchName(note.pitch).contains('#'))
+                headerAccidentals[note.tick] += 11;
     if (!v.page)
         return;
 
     // TuxGuitar's duration widths in screen pixels, scaled with staff size and zoom.
     const double factor = v.staffSize / 67. * v.zoom / 100.;
-    const double available = qMax(230, v.viewportWidth - qRound(181 * v.staffSize / 100.) - 24);
     QMap<int, int> padding;
     for (int tick : std::as_const(rhythm.beats))
         padding[tick];
@@ -240,6 +244,7 @@ void Canvas::layoutStaff()
             x += space * factor;
         }
         x += (empty ? 10 : 26) * factor;
+        const double available = qMax(230, v.viewportWidth - staffOrigin(systemStarts.last()) - 24);
         if (start > systemStarts.last() && (x - columns.value(systemStarts.last()) > available ||
                                            bar - d.score.barAt(systemStarts.last()) >= v.measures))
             systemStarts.append(start);
@@ -275,14 +280,21 @@ double Canvas::rowScale(int index) const
     if (!v.page)
         return 1;
     double natural = column(rowEnd(index)) - column(rowStart(index));
-    double stretch = qMax(1., (v.viewportWidth - qRound(181 * v.staffSize / 100.) - 24.) / qMax(1., natural));
+    double stretch = qMax(1., (v.viewportWidth - staffOrigin(rowStart(index)) - 24.) / qMax(1., natural));
     return rowEnd(index) == d.score.end() ? qMin(stretch, 1.35) : stretch;
+}
+int Canvas::staffOrigin(int start) const
+{
+    const int minimum = v.page ? qRound(181 * v.staffSize / 100.) : v.origin();
+    // Clef, stacked meter and accidental columns are painted in scaled staff coordinates.
+    const int header = qCeil((181 + headerAccidentals.value(start)) * staffScale());
+    return qMax(minimum, header);
 }
 int Canvas::staffX(int tick, int index) const
 {
     if (engraved())
         return qRound(engraving->x(tick, index) * staffScale());
-    int origin = v.page ? qRound(181 * v.staffSize / 100.) : v.origin();
+    int origin = staffOrigin(rowStart(index));
     return origin + qRound((column(tick) - column(rowStart(index))) * rowScale(index));
 }
 QPoint Canvas::scorePoint(QPoint pt) const
@@ -363,7 +375,9 @@ void Canvas::resizeContent()
 }
 int Canvas::linkedScroll(int offset, bool fromStaff) const
 {
-    if (v.page || !engraved() || offset == 0)
+    if (v.page || offset == 0)
+        return offset;
+    if (!engraved())
         return offset;
     const int anchor = v.origin();
     if (fromStaff)
@@ -795,14 +809,14 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (bar.tempo && i > 0)
             name += "  " + QString::number(bar.tempo) + " bpm";
         p.setPen(QColor("#a32b2b"));
-        p.drawText(left, top - 5, name);
+        p.drawText(left, tick == start ? top - 16 : top - 5, name);
         p.setPen(ink);
         int meterY = score ? base - 24 : (tabTop(index) + bottom) / 2;
         if (!engraved() && (tick == start || bar.beats != d.score.bars[i - 1].beats || bar.unit != d.score.bars[i - 1].unit))
         {
             p.setFont(QFont("Georgia", 15, QFont::Bold));
             if (tick != start)
-                p.drawText(left + 6, 76, QString("%1/%2").arg(bar.beats).arg(bar.unit));
+                p.drawText(left + 6, top - 18, QString("%1/%2").arg(bar.beats).arg(bar.unit));
             else
             {
                 if (bar.beats < 10 && bar.unit < 10)
@@ -1021,7 +1035,7 @@ void Canvas::piano(QPainter &p, QRect area)
         p.setPen(QColor("#d5dbde"));
         text(p, 54, y + 8, pitchName(pitch, d.track().flats));
     }
-    int step = qMax(60, d.grid);
+    int step = d.grid;
     for (int t = v.time(area.left()) / step * step; t <= v.time(area.right()); t += step)
     {
         p.setPen(QColor(v.light ? (t % quarter ? "#cfd8de" : "#9eabb5") : (t % quarter ? "#373737" : "#505050")));
@@ -1038,6 +1052,8 @@ void Canvas::piano(QPainter &p, QRect area)
     const auto &visibleNotes = dragNotes.isEmpty() ? d.track().notes : dragNotes;
     for (const auto &n : visibleNotes)
     {
+        if (erased.contains(n.id))
+            continue;
         bool selected = d.selection.contains(n.id);
         auto rect = box(n);
         if (!rect.intersects(area))
@@ -1060,6 +1076,8 @@ void Canvas::piano(QPainter &p, QRect area)
             p.drawRoundedRect(rect.right() - 9, rect.top() + 3, 4, 6, 2, 2);
         }
     }
+    if (drawingNote)
+        p.fillRect(box(drawnNote), accent);
     if (drag == Select)
     {
         p.setPen(noteBlue);
@@ -1190,12 +1208,96 @@ void Canvas::laneEdit(QPoint pt, bool remove)
         });
     }
 }
+QIcon Canvas::pencilIcon()
+{
+    QPixmap pixmap(24, 24);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(Qt::black, 1));
+    painter.setBrush(QColor("#ffce75"));
+    painter.drawPolygon(QPolygon({{2,21},{5,13},{17,1},{23,7},{11,19}}));
+    painter.setBrush(Qt::white);
+    painter.drawPolygon(QPolygon({{2,21},{5,13},{11,19}}));
+    return QIcon(pixmap);
+}
+
+void Canvas::setDrawMode(bool enabled)
+{
+    drawMode = enabled;
+    setCursor(enabled ? QCursor(pencilIcon().pixmap(24, 24), 2, 21) : QCursor(Qt::ArrowCursor));
+    setToolTip({});
+}
+
+void Canvas::strokeTo(QPoint point)
+{
+    if (drag == Draw)
+    {
+        const int first = qMin(d.score.end() - 1, v.time(anchor.x())) / d.grid * d.grid;
+        const int last = qMin(d.score.end() - 1, v.time(point.x())) / d.grid * d.grid;
+        drawnNote = Note{0, qMin(first, last), qAbs(last - first) + d.grid,
+                         rowPitch(anchor.y()), -1, d.voice, d.velocity};
+        if (!drawingNote)
+            emit d.preview(drawnNote.pitch, d.velocity);
+        drawingNote = true;
+        current = point;
+        update();
+        return;
+    }
+    // Interpolate between pointer events so fast strokes do not skip grid cells.
+    const QPoint delta = point - current;
+    const int steps = qMax(1, qMax(qAbs(delta.x()), qAbs(delta.y())) / 3);
+    for (int i = 1; i <= steps; ++i)
+    {
+        const QPoint pos = current + delta * (double(i) / steps);
+        if (!rect().contains(pos) || pos.x() < v.origin())
+            continue;
+        if (drag == Erase)
+        {
+            if (auto note = hit(pos))
+                erased.insert(note->id);
+            continue;
+        }
+    }
+    current = point;
+    update();
+}
+
+void Canvas::finishStroke()
+{
+    drag = None;
+    if (!erased.isEmpty())
+    {
+        d.change([&] {
+            d.track().notes.removeIf([&](const Note &note) { return erased.contains(note.id); });
+            d.selection.clear();
+        });
+    }
+    else if (drawingNote)
+        d.editRoll([&] { d.add(drawnNote); });
+    drawingNote = false;
+    erased.clear();
+    update();
+}
+
 void Canvas::mousePressEvent(QMouseEvent *e)
 {
     digits.invalidate();
     anchor = current = e->pos();
     bool extend = e->modifiers() & Qt::ControlModifier;
     drag = None;
+    drawingNote = false;
+    erased.clear();
+    if (kind == View::Roll && drawMode && !extend &&
+        (e->button() == Qt::LeftButton || e->button() == Qt::RightButton))
+    {
+        if (anchor.x() < v.origin())
+            return;
+        drag = e->button() == Qt::RightButton || hit(anchor) ? Erase : Draw;
+        previewPitch = -1;
+        strokeTo(anchor);
+        return;
+    }
     if (kind == View::Lane)
     {
         laneEdit(anchor, e->button() == Qt::RightButton);
@@ -1286,6 +1388,11 @@ void Canvas::mousePressEvent(QMouseEvent *e)
 }
 void Canvas::mouseDoubleClickEvent(QMouseEvent *e)
 {
+    if (kind == View::Roll && drawMode)
+    {
+        mousePressEvent(e);
+        return;
+    }
     if (kind != View::Roll && kind != View::Staff)
         return;
     drag = None;
@@ -1322,6 +1429,13 @@ void Canvas::mouseDoubleClickEvent(QMouseEvent *e)
 }
 void Canvas::mouseMoveEvent(QMouseEvent *e)
 {
+    if (drag == Draw || drag == Erase)
+    {
+        strokeTo(e->pos());
+        return;
+    }
+    if (drawMode && drag == None)
+        return;
     current = e->pos();
     if (kind == View::Staff && drag == Select && (current - anchor).manhattanLength() > 4)
     {
@@ -1424,6 +1538,12 @@ void Canvas::shift(Note &n) const
 }
 void Canvas::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (drag == Draw || drag == Erase)
+    {
+        strokeTo(e->pos());
+        finishStroke();
+        return;
+    }
     current = e->pos();
     if (kind == View::Staff && drag == Select)
     {

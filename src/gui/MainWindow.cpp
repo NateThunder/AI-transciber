@@ -660,6 +660,9 @@ class Workspace : public QObject
                                               "Scores (*.mt *.mid *.midi *.gp3 *.gp4 *.gp5 *.gp *.gpx *.musicxml "
                                               "*.xml *.mxl *.json);;All files (*)"));
         });
+        action(file, "Import MIDI...", QKeySequence("Ctrl+I"), [this] {
+            open(QFileDialog::getOpenFileName(window, "Import MIDI", {}, "MIDI (*.mid *.midi)"));
+        });
         recentMenu = file->addMenu("Open Recent");
         connect(recentMenu, &QMenu::aboutToShow, this, &Workspace::refreshRecent);
         action(file, "Home", {}, [this] { tabs->setCurrentWidget(home); });
@@ -1159,6 +1162,10 @@ class Workspace : public QObject
         loop->setShortcut(QKeySequence("F9"));
         loop->setCheckable(true);
         connect(loop, &QAction::toggled, this, [this](bool b) { transport.loop = b; });
+        auto click = bar->addAction("Metronome");
+        click->setCheckable(true);
+        click->setToolTip("Toggle metronome click");
+        connect(click, &QAction::toggled, this, [this](bool enabled) { transport.metronome = enabled; });
         tempo->setRange(1, 999);
         tempo->setSuffix(" bpm");
         tempo->setKeyboardTracking(false);
@@ -1449,7 +1456,7 @@ class Workspace : public QObject
                                     "tr",     "T",    "S",      "Pop",     "NH",     "AH", "Bar", "///", "Gr", "<"};
             auto b = button(effects, i / 5, i % 5, marks[i]);
             b->setAccessibleName(name);
-            const QStringList keys{"H", "", "S", "B", "V", "!", "P", "", "I", "", "X", "O",
+            const QStringList keys{"H", "", "S", "Shift+B", "V", "!", "P", "", "I", "", "X", "O",
                                    ";", ":", "N", ")", "$", "", "Y", "Ctrl+Alt+Y", "Ctrl+Alt+V", "", "G", "<"};
             const auto key = keys.at(i);
             if (!key.isEmpty())
@@ -1555,6 +1562,15 @@ class Workspace : public QObject
             }
             staff->focusNote();
         });
+        auto draw = midiBar->addAction(Canvas::pencilIcon(), "Draw (B)");
+        draw->setCheckable(true);
+        draw->setToolTip("Drag from an empty cell to draw one note. Start on a note to erase. Ctrl bypasses Draw.");
+        draw->setShortcut(QKeySequence("B"));
+        draw->setShortcutContext(Qt::WidgetShortcut);
+        draw->setAutoRepeat(false);
+        staff->addAction(draw);
+        roll->addAction(draw);
+        connect(draw, &QAction::toggled, roll, &Canvas::setDrawMode);
         midiBar->addWidget(new QLabel("  Snap  "));
         snapBox->addItems({"1/4", "1/8", "1/16", "1/32", "1/64", "1/8 triplet", "1/16 triplet"});
         snapBox->setCurrentIndex(2);

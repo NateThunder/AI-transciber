@@ -2,6 +2,7 @@
 #include "Views.h"
 #include <QAudioOutput>
 #include <QMediaPlayer>
+#include <QSoundEffect>
 
 namespace mt
 {
@@ -16,6 +17,7 @@ class Transport : public QObject
     void stop();
     void rewind();
     bool written = false, original = false, loop = false;
+    bool metronome = false;
     bool playing() const
     {
         return timer.isActive();
@@ -29,6 +31,9 @@ class Transport : public QObject
     Display &v;
     void *device = nullptr;
     QMediaPlayer player;
+    QSoundEffect beatClick, accentClick;
+    QVector<QPair<double, bool>> clicks;
+    int clickCursor = 0;
     QElapsedTimer elapsed;
     QTimer timer, preview;
     QVector<Span> spans;

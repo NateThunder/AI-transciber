@@ -4,6 +4,25 @@
 
 namespace mt
 {
+#ifdef Q_OS_WASM
+// The shared canvas paints notation itself when no external engraver is ready.
+class MuseEngraving : public QObject
+{
+    Q_OBJECT
+  public:
+    using QObject::QObject;
+    void request(const Score &, int, const StaffRhythm &, int, int) {}
+    void reset() {}
+    bool ready() const { return false; }
+    QVector<int> starts() const { return {}; }
+    int x(int, int) const { return 0; }
+    int barX(int, int) const { return 0; }
+    void draw(QPainter &, int, int, int) const {}
+  signals:
+    void updated();
+    void failed(QString);
+};
+#else
 // MuseScore Studio runs as a separate converter. MT owns the document and all editing.
 class MuseEngraving : public QObject
 {
@@ -51,4 +70,5 @@ class MuseEngraving : public QObject
     void run();
     bool load();
 };
+#endif
 } // namespace mt

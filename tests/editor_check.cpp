@@ -22,6 +22,9 @@ int main(int argc, char **argv)
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor").setValue("measures", 4);
+    if (qEnvironmentVariableIsSet("MT_SHEET_TEST_ROOT"))
+        QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor")
+            .setValue("sheetRoot", qEnvironmentVariable("MT_SHEET_TEST_ROOT"));
     auto checkMuseScore = qEnvironmentVariableIsSet("MT_TEST_MUSESCORE");
     // A saved preference from earlier releases must not disable MuseScore.
     QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor").setValue("museScore", false);
@@ -42,6 +45,28 @@ int main(int argc, char **argv)
         CHECK(overlapEngine.current());
         CHECK(overlapEngine.x(0, 0) < overlapEngine.x(240, 0));
         CHECK(overlapEngine.x(240, 0) < overlapEngine.x(480, 0));
+    }
+    {
+        Display display;
+        display.zoom = 200;
+        display.measures = 1;
+        Document doc;
+        Score score;
+        score.bars = {Bar{4, 4}, Bar{6, 8}};
+        score.rebuild();
+        doc.replace(score);
+        Canvas staff(doc, display, View::Staff);
+        const auto empty = staff.grab().toImage();
+        const int rowHeight = staff.height() / 2;
+        const double scale = display.staffSize / 100. * display.zoom / 100.;
+        const QRect signature(qRound(114 * scale), qRound(80 * scale), qRound(36 * scale), qRound(55 * scale));
+        score.tracks[0].notes = {Note{1, 0, 240, 66, 0}, Note{2, 0, 240, 61, 1},
+                                 Note{3, 1920, 240, 66, 0}, Note{4, 1920, 240, 61, 1}};
+        score.rebuild();
+        doc.replace(score);
+        const auto filled = staff.grab().toImage();
+        CHECK(empty.copy(signature) == filled.copy(signature));
+        CHECK(empty.copy(signature.translated(0, rowHeight)) == filled.copy(signature.translated(0, rowHeight)));
     }
     {
         Display display;
@@ -131,6 +156,23 @@ int main(int argc, char **argv)
     if (argc == 1)
     {
         CHECK(doc->track().notes.isEmpty() && doc->score.bars.size() == 1);
+        roll->setFocus();
+        QTest::keyClick(roll, Qt::Key_B);
+        CHECK(roll->cursor().shape() == Qt::BitmapCursor);
+        const QPoint firstCell(110, Canvas::row(64) + 8);
+        const QPoint thirdCell = firstCell + QPoint(50, 0);
+        QTest::mousePress(roll, Qt::LeftButton, Qt::NoModifier, firstCell);
+        QTest::mouseRelease(roll, Qt::LeftButton, Qt::NoModifier, thirdCell);
+        CHECK(doc->track().notes.size() == 1 && doc->track().notes.first().length == 360);
+        QTest::mousePress(roll, Qt::LeftButton, Qt::NoModifier, thirdCell);
+        QTest::mouseRelease(roll, Qt::LeftButton, Qt::NoModifier, firstCell);
+        CHECK(doc->track().notes.isEmpty());
+        doc->undo();
+        CHECK(doc->track().notes.size() == 1 && doc->track().notes.first().length == 360);
+        doc->undo();
+        CHECK(doc->track().notes.isEmpty());
+        QTest::keyClick(roll, Qt::Key_B);
+        CHECK(roll->cursor().shape() != Qt::BitmapCursor);
         if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
             CHECK(window.grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".blank.png"));
         doc->replace(Score::study());
@@ -286,6 +328,16 @@ int main(int argc, char **argv)
         auto start = window.findChild<QPushButton *>("createScore");
         auto results = window.findChild<QComboBox *>("sheetResults");
         CHECK(source && output && start && results);
+        if (qEnvironmentVariableIsSet("MT_SHEET_TEST_ROOT"))
+        {
+            for (auto box : navigation->findChildren<QCheckBox *>())
+            {
+                if (box->text() == "Lead sheet")
+                    box->setChecked(false);
+                if (box->text() == "Guitar / bass TAB")
+                    box->setChecked(true);
+            }
+        }
         source->setText(qEnvironmentVariable("MT_SHEET_SOURCE"));
         output->setText(dir.path());
         start->click();
@@ -298,9 +350,6 @@ int main(int argc, char **argv)
             for (auto field : navigation->findChildren<QPlainTextEdit *>())
                 qInfo() << field->toPlainText().right(800);
         CHECK(results->count() > 0 && QFileInfo::exists(results->currentData().toString()));
-        for (auto button : navigation->findChildren<QPushButton *>())
-            if (button->text() == "Open in MT")
-                button->click();
         CHECK(doc->dirty() && !doc->track().notes.isEmpty());
         CHECK(doc->save(dir.filePath("transcribed.mt")));
         window.close();

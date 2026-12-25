@@ -12,6 +12,19 @@ using namespace mt;
     } while (false)
 int main()
 {
+    CHECK(chordSymbol("G major 7") == "Gmaj7");
+    CHECK(chordSymbol("Bbminor-seventh/F") == "Bbm7/F");
+    CHECK(chordSymbol("D:dominant") == "D7");
+    CHECK(chordSymbol("F#major") == "F#");
+    CHECK(chordSymbol("C half-diminished") == "Cm7b5");
+    CHECK(chordSymbol("GM7") == "Gmaj7");
+    CHECK(chordSymbol("Gm7") == "Gm7");
+    CHECK(chordSymbol("A minor passage") == "A minor passage");
+    {
+        Score score;
+        score.chords.insert(0, "Gmajor-seventh");
+        CHECK(Score::parse(score.json()).chords.value(0) == "Gmaj7");
+    }
     {
         Document tab;
         auto &notes = tab.track().notes;
