@@ -11,7 +11,7 @@ class Transport : public QObject
   public:
     Transport(Document &doc, Display &display);
     ~Transport();
-    void audition(int pitch, int program);
+    void audition(int pitch, int program, int velocity = 90, bool drums = false);
     void toggle();
     void stop();
     void rewind();

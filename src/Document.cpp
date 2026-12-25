@@ -186,6 +186,133 @@ void Document::erase(bool rest)
     });
 }
 
+// Piano-roll edits operate on sounding time, including imported performance offsets.
+static void commitTiming(Note &note)
+{
+    note.edited = true;
+    if (note.sourceTick >= 0)
+    {
+        note.sourceTick = note.start();
+        note.sourceLength = note.duration();
+    }
+}
+
+void Document::overwriteRoll(Track &partTrack, int &nextId) const
+{
+    overwriteNotes(partTrack, nextId, false);
+}
+
+void Document::moveString(int step)
+{
+    if (!track().guitar)
+        return report("String changes require a fretted instrument.");
+    if (selection.isEmpty())
+        return report("Select a note to change its string.");
+    for (const auto &n : std::as_const(track().notes))
+        if (selection.contains(n.id) && (n.string < 0 || !track().fits(n.pitch, n.string + step)))
+            return report("This pitch cannot be played on the adjacent string.");
+
+    change([&] {
+        for (auto &n : track().notes)
+            if (selection.contains(n.id))
+            {
+                n.string += step;
+                n.locked = true;
+            }
+        overwriteNotes(track(), score.nextId, true);
+        if (auto n = track().find(*selection.begin()))
+        {
+            string = n->string;
+            pitch = n->pitch;
+            tick = n->tick;
+        }
+    }, false, true);
+}
+
+void Document::overwriteNotes(Track &partTrack, int &nextId, bool byString) const
+{
+    // TAB occupies a written interval on a physical string. Roll edits use sounding time by pitch.
+    auto lane = [byString](const Note &n) { return byString ? n.string : n.pitch; };
+    auto onset = [byString](const Note &n) { return byString ? n.tick : n.start(); };
+    auto span = [byString](const Note &n) { return byString ? n.length : n.duration(); };
+    QHash<int, QVector<Note>> edits;
+    for (auto &note : partTrack.notes)
+    {
+        if (!selection.contains(note.id))
+            continue;
+        if (byString)
+            note.edited = true;
+        else
+            commitTiming(note);
+        if (partTrack.guitar && !note.locked && !partTrack.fits(note.pitch, note.string))
+            note.string = -1;
+        edits[lane(note)].append(note);
+    }
+    for (auto &cuts : edits)
+        std::sort(cuts.begin(), cuts.end(), [&](const Note &a, const Note &b) { return onset(a) < onset(b); });
+
+    QVector<Note> result;
+    for (const auto &note : std::as_const(partTrack.notes))
+    {
+        auto cuts = edits.constFind(lane(note));
+        if (selection.contains(note.id) || cuts == edits.cend())
+        {
+            result.append(note);
+            continue;
+        }
+        int start = onset(note);
+        const int end = start + span(note);
+        bool kept = false;
+        auto keep = [&](int until) {
+            if (start >= until)
+                return;
+            Note piece = note;
+            if (kept)
+                piece.id = nextId++;
+            kept = true;
+            piece.tick = start;
+            piece.length = until - start;
+            piece.offset = piece.gate = piece.tuplet = 0;
+            piece.tie = note.tie && until == end;
+            commitTiming(piece);
+            result.append(piece);
+        };
+        for (const auto &cut : cuts.value())
+        {
+            if (onset(cut) >= end)
+                break;
+            int after = onset(cut) + span(cut);
+            if (after <= start || (partTrack.guitar && cut.string >= 0 && note.string >= 0 &&
+                                   cut.string != note.string))
+                continue;
+            keep(onset(cut));
+            start = after;
+        }
+        if (start == onset(note))
+            result.append(note);
+        else
+            keep(end);
+    }
+    partTrack.notes = std::move(result);
+}
+
+void Document::editRoll(const std::function<void()> &action)
+{
+    change([&] {
+        action();
+        auto &partTrack = track();
+        overwriteRoll(partTrack, score.nextId);
+        if (auto current = partTrack.find(*selection.begin()))
+        {
+            tick = current->tick;
+            pitch = current->pitch;
+            if (partTrack.guitar && (current->string < 0 || selection.size() > 1))
+                optimiseSelection();
+            string = qMax(0, current->string);
+        }
+    }, false, true);
+}
+
 void Document::optimiseSelection()
 {
     int first = tick, last = tick;
@@ -219,6 +346,11 @@ void Document::enter(int fret, int requested, bool merge)
         emit warning("Outside this string's fret range.");
         return;
     }
+    const bool tabEntry = tab && requested >= 0;
+    if (tabEntry)
+        for (const auto &n : std::as_const(t.notes))
+            if (n.string == requested && n.voice != voice && n.tick <= tick && tick < n.tick + n.length)
+                return report(QString("String %1 is in use by voice %2.").arg(requested + 1).arg(n.voice));
     change(
         [&] {
             auto &current = track();
@@ -232,9 +364,29 @@ void Document::enter(int fret, int requested, bool merge)
                 }
             if (!target)
             {
-                add(Note{0, tick, entryLength(tick), value, requested, voice});
+                int span = entryLength(tick);
+                if (tabEntry)
+                {
+                    // A new attack ends the preceding note and stops at the next attack.
+                    for (auto &n : current.notes)
+                    {
+                        if (n.string != requested)
+                            continue;
+                        if (n.tick > tick)
+                            span = qMin(span, n.tick - tick);
+                        else if (n.tick < tick && n.tick + n.length > tick)
+                        {
+                            n.length = tick - n.tick;
+                            n.tie = false;
+                            n.tuplet = 0;
+                            n.gate = qMax(1 - n.length, qMin(n.gate, -n.offset));
+                            commitTiming(n);
+                        }
+                    }
+                }
+                add(Note{0, tick, span, value, requested, voice});
                 target = &current.notes.last();
-                target->tuplet = tuplet;
+                target->tuplet = span == entryLength(tick) ? tuplet : 0;
             }
             target->pitch = value;
             target->string = requested;
@@ -243,9 +395,12 @@ void Document::enter(int fret, int requested, bool merge)
             pitch = value;
             if (requested >= 0)
                 string = requested;
-            optimiseSelection();
+            if (tabEntry)
+                target->edited = true;
+            else
+                optimiseSelection();
         },
-        merge);
+        merge, tabEntry);
     if (value >= 0 && value <= 127)
         emit preview(value);
 }

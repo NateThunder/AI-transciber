@@ -16,14 +16,48 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
         xml.writeEmptyElement(name);
         xml.writeAttribute("type", type);
     };
-    auto rest = [&](int length, int voice) {
-        if (length <= 0)
-            return;
-        begin("note");
-        xml.writeEmptyElement("rest");
-        number("duration", length);
-        number("voice", voice);
-        end();
+    static const QMap<int, QString> types{{1920,"whole"}, {960,"half"}, {480,"quarter"},
+        {240,"eighth"}, {120,"16th"}, {60,"32nd"}, {30,"64th"}};
+    auto writeDuration = [&](int length, int tuplet) {
+        const auto duration = writtenDuration(length, tuplet);
+        if (types.contains(duration.ticks))
+            xml.writeTextElement("type", types.value(duration.ticks));
+        if (duration.dotted)
+            xml.writeEmptyElement("dot");
+        if (duration.tuplet)
+        {
+            begin("time-modification");
+            number("actual-notes", duration.tuplet);
+            number("normal-notes", duration.tuplet == 3 ? 2 : duration.tuplet <= 7 ? 4 : 8);
+            end();
+        }
+    };
+    auto segmentLength = [&](int length, int tuplet) {
+        if (types.contains(writtenDuration(length, tuplet).ticks))
+            return length;
+        for (auto it = types.constEnd(); it != types.constBegin();)
+        {
+            --it;
+            if (it.key() <= length)
+                return it.key();
+        }
+        return length;
+    };
+    auto rest = [&](int length, int voice, bool measure = false) {
+        while (length > 0)
+        {
+            int segment = measure ? length : segmentLength(length, 0);
+            begin("note");
+            xml.writeEmptyElement("rest");
+            if (measure)
+                xml.writeAttribute("measure", "yes");
+            number("duration", segment);
+            number("voice", voice);
+            if (!measure)
+                writeDuration(segment, 0);
+            end();
+            length -= segment;
+        }
     };
     xml.writeStartDocument();
     begin("score-partwise");
@@ -37,7 +71,7 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
     begin("part");
     xml.writeAttribute("id", "P1");
     int index = 0;
-    QSet<QPair<int,int>> tied;
+    QMap<std::tuple<int, int, int>, int> tied;
     for (int i = 0; i < score.bars.size(); ++i)
     {
         const Bar &bar = score.bars[i];
@@ -85,14 +119,50 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
             number("offset", chord.key() - from);
             end();
         }
-        QMap<int, QVector<const Note *>> voices;
+        QMap<int, QVector<Note>> voices;
         while (index < rhythm.notes.size() && rhythm.notes[index].tick < until)
         {
             const auto &n = rhythm.notes[index++];
-            voices[n.voice].append(&n);
+            voices[n.voice].append(n);
+        }
+        // MusicXML chords share a duration and each voice advances monotonically.
+        // Imported guitar notes can overlap with different durations in one voice.
+        // Split those overlaps into tied chords without changing the document.
+        for (auto &notes : voices)
+        {
+            QSet<int> edges;
+            for (const auto &n : notes)
+            {
+                edges.insert(n.tick);
+                edges.insert(n.tick + n.length);
+            }
+            auto cuts = edges.values();
+            std::sort(cuts.begin(), cuts.end());
+            QVector<Note> fragments;
+            for (const auto &n : notes)
+            {
+                auto cut = std::upper_bound(cuts.begin(), cuts.end(), n.tick);
+                for (int tick = n.tick; tick < n.tick + n.length;)
+                {
+                    Note fragment = n;
+                    fragment.tick = tick;
+                    fragment.length = segmentLength(*cut - tick, n.tuplet);
+                    fragment.tie = n.tie || tick + fragment.length < n.tick + n.length;
+                    if (tick != n.tick)
+                        fragment.technique.clear();
+                    fragments.append(fragment);
+                    tick += fragment.length;
+                    if (tick == *cut)
+                        ++cut;
+                }
+            }
+            std::stable_sort(fragments.begin(), fragments.end(), [](const Note &a, const Note &b) {
+                return a.tick == b.tick ? a.pitch > b.pitch : a.tick < b.tick;
+            });
+            notes = std::move(fragments);
         }
         if (voices.isEmpty())
-            rest(bar.length(), 1);
+            rest(bar.length(), 1, true);
         for (auto voice = voices.cbegin(); voice != voices.cend(); ++voice)
         {
             if (voice != voices.cbegin())
@@ -102,16 +172,9 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
                 end();
             }
             int cursor = from, prior = -1;
-            for (const Note *note : voice.value())
+            for (const Note &n : voice.value())
             {
-                const Note &n = *note;
                 bool chord = prior == n.tick;
-                if (!chord && cursor > n.tick)
-                {
-                    begin("backup");
-                    number("duration", cursor - n.tick);
-                    end();
-                }
                 if (!chord)
                     rest(n.tick - cursor, n.voice);
                 begin("note");
@@ -127,30 +190,18 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
                 number("octave", midi / 12 - 1);
                 end();
                 number("duration", n.length);
-                QPair<int,int> key{n.voice,n.pitch};
-                bool stop = tied.remove(key);
+                auto key = std::make_tuple(n.voice, n.pitch, n.string);
+                bool stop = tied.value(key, -1) == n.tick;
+                tied.remove(key);
                 if (stop)
                     marker("tie", "stop");
                 if (n.tie)
                 {
                     marker("tie", "start");
-                    tied.insert(key);
+                    tied.insert(key, n.tick + n.length);
                 }
                 number("voice", n.voice);
-                const auto duration = writtenDuration(n.length, n.tuplet);
-                static const QMap<int, QString> types{{1920,"whole"}, {960,"half"}, {480,"quarter"},
-                    {240,"eighth"}, {120,"16th"}, {60,"32nd"}, {30,"64th"}};
-                if (types.contains(duration.ticks))
-                    xml.writeTextElement("type", types.value(duration.ticks));
-                if (duration.dotted)
-                    xml.writeEmptyElement("dot");
-                if (duration.tuplet)
-                {
-                    begin("time-modification");
-                    number("actual-notes", duration.tuplet);
-                    number("normal-notes", duration.tuplet == 3 ? 2 : duration.tuplet <= 7 ? 4 : 8);
-                    end();
-                }
+                writeDuration(n.length, n.tuplet);
                 if (n.technique == "Dead note")
                     xml.writeTextElement("notehead","x");
                 if (n.technique.contains("harmonic", Qt::CaseInsensitive))
@@ -234,7 +285,7 @@ MuseEngraving::MuseEngraving(QObject *parent) : QObject(parent)
         if (error == QProcess::FailedToStart)
         {
             timeout.stop();
-            emit failed("MuseScore Studio could not start. Using MT notation.");
+            fail("MuseScore Studio could not start.");
         }
     });
     connect(&process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
@@ -245,13 +296,18 @@ MuseEngraving::MuseEngraving(QObject *parent) : QObject(parent)
                 delay.start(1);
             return;
         }
+        auto priorSystems = std::move(systems);
+        auto priorPages = std::move(pages);
+        systems.clear();
+        pages.clear();
         if (status != QProcess::NormalExit || code || !load())
         {
-            systems.clear();
-            pages.clear();
-            emit failed("MuseScore could not align this score. Using MT notation.");
+            systems = std::move(priorSystems);
+            pages = std::move(priorPages);
+            fail("MuseScore could not align this score.");
             return;
         }
+        message.clear();
         emit updated();
     });
 }
@@ -271,6 +327,7 @@ void MuseEngraving::reset()
     delay.stop();
     stale = true;
     input.clear();
+    message.clear();
     systems.clear();
     pages.clear();
 }
@@ -278,17 +335,36 @@ void MuseEngraving::reset()
 void MuseEngraving::request(const Score &score, int part, const StaffRhythm &rhythm, int width, int measures)
 {
     auto xml = engravingXml(score, score.tracks[part], rhythm, measures);
-    if (input == xml && targetWidth == width && linear == (measures == 0))
+    if (input == xml && targetWidth == width && targetPart == part && targetMeasures == measures)
         return;
-    reset();
+    // Preserve the last completed engraving while edits are converted, provided
+    // its coordinate system still matches the requested layout.
+    if (targetPart != part || targetMeasures != measures || targetWidth != width || boundaries != score.boundaries)
+        reset();
+    stale = true;
+    message = "Updating notation...";
     input = xml;
+    targetPart = part;
+    targetMeasures = measures;
     linear = measures == 0;
     targetWidth = width;
     boundaries = score.boundaries;
     onsets.clear();
     for (const auto &n : rhythm.notes)
         onsets.insert(n.tick);
+    if (executable().isEmpty())
+    {
+        message = "Install MuseScore Studio 4 to display standard notation.";
+        return;
+    }
     delay.start(550);
+}
+
+void MuseEngraving::fail(QString reason)
+{
+    message = reason;
+    emit failed(reason);
+    emit updated();
 }
 
 void MuseEngraving::run()
@@ -303,15 +379,17 @@ void MuseEngraving::run()
     };
     // A 100 dpi position export uses the same coordinate system as the SVG viewBox.
     double width = targetWidth / (1200. * 48 / 330.709);
+    // Reserve ledger and tie clearance down to MIDI 0 on the intermediate
+    // SVG page before midpoint cropping. MT packs the visible rows separately.
     QString style = QString(R"(<museScore version="4.00"><Style>
         <pageWidth>%1</pageWidth><pagePrintableWidth>%2</pagePrintableWidth>
         <pageOddLeftMargin>0.25</pageOddLeftMargin><pageEvenLeftMargin>0.25</pageEvenLeftMargin>
-        <minSystemDistance>16</minSystemDistance><showMeasureNumber>0</showMeasureNumber>
+        <minSystemDistance>44</minSystemDistance><showMeasureNumber>0</showMeasureNumber>
         </Style></museScore>)").arg(width + .5).arg(width);
     if (!folder.isValid() || !write("score.musicxml", input) || !write("style.mss",style.toUtf8()) ||
         !write("job.json",R"([{"in":"score.musicxml","out":["page.svg","score.spos","score.mpos"]}])"))
     {
-        emit failed("Could not prepare MuseScore files. Using MT notation.");
+        fail("Could not prepare MuseScore files.");
         return;
     }
     auto env = QProcessEnvironment::systemEnvironment();
@@ -440,8 +518,21 @@ void MuseEngraving::draw(QPainter &p, int row, int top, int bottom) const
             continue;
         auto &page = *pages[line.page];
         double scale = 48. / line.bounds.height();
+        // Crop each SVG system separately. The full page also contains adjacent
+        // systems, whose notes must never bleed into MT's staff or TAB rows.
+        double clipTop = top - 78, clipBottom = bottom;
+        if (i > 0 && systems[i - 1].page == line.page)
+        {
+            double boundary = (systems[i - 1].bounds.bottom() + line.bounds.top()) / 2;
+            clipTop = qMax(clipTop, top + (boundary - line.bounds.top()) * scale);
+        }
+        if (i + 1 < systems.size() && systems[i + 1].page == line.page)
+        {
+            double boundary = (line.bounds.bottom() + systems[i + 1].bounds.top()) / 2;
+            clipBottom = qMin(clipBottom, top + (boundary - line.bounds.top()) * scale);
+        }
         p.save();
-        p.setClipRect(QRectF(15 + line.offset, top - 78, line.bounds.width() * scale + 50, bottom - top + 78),
+        p.setClipRect(QRectF(15 + line.offset, clipTop, line.bounds.width() * scale + 50, clipBottom - clipTop),
                       Qt::IntersectClip);
         p.setCompositionMode(QPainter::CompositionMode_Multiply);
         QRectF source = page.viewBoxF();

@@ -16,20 +16,39 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
     connect(&preview, &QTimer::timeout, this, &Transport::silence);
     connect(&d, &Document::changed, this, &Transport::stop);
     connect(&d, &Document::moved, this, &Transport::stop);
-    connect(&d, &Document::preview, this, [this](int pitch) {
-        audition(pitch, d.track().program);
+    connect(&d, &Document::preview, this, [this](int pitch, int velocity) {
+        audition(pitch, d.track().program, velocity, d.track().drums);
     });
     connect(&player, &QMediaPlayer::errorOccurred, this, [this] {
         stop();
         d.report(player.errorString());
     });
 }
-void Transport::audition(int pitch, int program)
+void Transport::audition(int pitch, int program, int velocity, bool drums)
 {
-    silence();
-    send(0xc0 | (program << 8));
-    send(0x90 | (pitch << 8) | (90 << 16));
-    preview.start(330);
+    if (playing())
+        stop();
+    if (!device)
+    {
+        HMIDIOUT output{};
+        if (midiOutOpen(&output, MIDI_MAPPER, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
+        {
+            d.report("Cannot preview note. MIDI output unavailable.");
+            return;
+        }
+        device = output;
+    }
+    if (preview.isActive())
+        silence();
+    auto output = static_cast<HMIDIOUT>(device);
+    const int channel = drums ? 9 : 0;
+    if ((!drums && midiOutShortMsg(output, 0xc0 | (program << 8)) != MMSYSERR_NOERROR) ||
+        midiOutShortMsg(output, 0x90 | channel | (pitch << 8) | (velocity << 16)) != MMSYSERR_NOERROR)
+    {
+        d.report("MIDI output failed to play the preview.");
+        return;
+    }
+    preview.start(500);
 }
 Transport::~Transport()
 {
@@ -166,7 +185,7 @@ void Transport::schedule()
         for (int i = 0; i < notes.size(); ++i)
         {
             auto &n = notes[i];
-            int key = n.voice * 128 + n.pitch;
+            int key = (n.voice * 128 + n.pitch) * (maxStrings + 1) + n.string + 1;
             int prior = tied.value(key, -1);
             if (prior >= 0 && notes[prior].tick + notes[prior].length == n.tick)
             {

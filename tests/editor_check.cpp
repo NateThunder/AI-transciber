@@ -23,7 +23,96 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor").setValue("measures", 4);
     auto checkMuseScore = qEnvironmentVariableIsSet("MT_TEST_MUSESCORE");
-    QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor").setValue("museScore", checkMuseScore);
+    // A saved preference from earlier releases must not disable MuseScore.
+    QSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor").setValue("museScore", false);
+    if (checkMuseScore)
+    {
+        // Overlapping imported guitar notes must produce valid engraving chords.
+        Score overlap;
+        overlap.tracks[0].notes = {Note{1, 0, 480, 64, 0}, Note{2, 240, 480, 59, 1},
+                                   Note{3, 480, 120, 55, 2}, Note{4, 480, 240, 50, 3}};
+        overlap.nextId = 5;
+        overlap.rebuild();
+        StaffRhythm overlapRhythm;
+        overlapRhythm.rebuild(overlap, overlap.tracks[0]);
+        MuseEngraving overlapEngine(nullptr);
+        QSignalSpy overlapFailures(&overlapEngine, &MuseEngraving::failed);
+        overlapEngine.request(overlap, 0, overlapRhythm, 950, 4);
+        CHECK(QTest::qWaitFor([&] { return overlapEngine.current() || !overlapFailures.isEmpty(); }, 30000));
+        CHECK(overlapEngine.current());
+        CHECK(overlapEngine.x(0, 0) < overlapEngine.x(240, 0));
+        CHECK(overlapEngine.x(240, 0) < overlapEngine.x(480, 0));
+    }
+    {
+        Display display;
+        CHECK(!display.tabTies && !display.tabLocks);
+        Document pair;
+        Score score;
+        score.tracks[0].notes = {Note{1, 0, 480, 64, 0}, Note{2, 0, 480, 64, 1},
+                                 Note{3, 480, 480, 64, 0}};
+        score.nextId = 4;
+        score.rebuild();
+        pair.replace(score);
+        Canvas piano(pair, display, View::Roll);
+        Canvas velocity(pair, display, View::Lane);
+        QSignalSpy previews(&pair, &Document::preview);
+        int y = Canvas::row(64);
+        int x = display.x(120);
+        CHECK(piano.grab().toImage().pixelColor(x, y + 12) == QColor("#70d995"));
+        QTest::mouseClick(&piano, Qt::LeftButton, Qt::NoModifier, QPoint(x, y + 4));
+        CHECK(pair.selection.contains(1));
+        QTest::mouseClick(&piano, Qt::LeftButton, Qt::NoModifier, QPoint(x, y + 12));
+        CHECK(pair.selection.contains(2) && !pair.selection.contains(1));
+        QTest::mouseClick(&velocity, Qt::LeftButton, Qt::NoModifier, QPoint(display.x(0), 44));
+        CHECK(pair.track().find(1)->velocity == 96 && pair.track().find(2)->velocity == 63);
+        previews.clear();
+        for (int i = 0; i < 2; ++i)
+            QTest::mouseClick(&piano, Qt::LeftButton, Qt::NoModifier, QPoint(x, y + 12));
+        CHECK(previews.size() == 2);
+        CHECK(previews.last().at(0).toInt() == 64 && previews.last().at(1).toInt() == 63);
+        StaffRhythm rhythm;
+        score.tracks[0].find(2)->tie = true;
+        rhythm.rebuild(score, score.tracks[0]);
+        for (const auto &note : rhythm.notes)
+            CHECK(!note.tie);
+    }
+    {
+        Display display;
+        Document rollDoc;
+        Score score;
+        score.tracks[0].notes = {Note{1, 0, 960, 64, 0}, Note{2, 0, 960, 64, 1}};
+        score.nextId = 3;
+        score.rebuild();
+        rollDoc.replace(score);
+        rollDoc.length = 240;
+        Canvas piano(rollDoc, display, View::Roll);
+        int y = Canvas::row(64) + 4;
+        QTest::mouseDClick(&piano, Qt::LeftButton, Qt::NoModifier, QPoint(display.x(240), y));
+        CHECK(rollDoc.track().notes.size() == 4 && rollDoc.track().find(1)->length == 240);
+        CHECK(rollDoc.track().find(2)->length == 960 && rollDoc.track().find(3)->tick == 240);
+        CHECK(rollDoc.track().find(4)->tick == 480 && rollDoc.track().find(4)->length == 480);
+        QPoint edge(display.x(480) - 2, y);
+        QTest::mousePress(&piano, Qt::LeftButton, Qt::NoModifier, edge);
+        const QPoint covered(display.x(600), y);
+        auto pixel = [&] { return piano.grab().toImage().pixelColor(covered); };
+        const QColor original = pixel();
+        QTest::mouseMove(&piano, edge + QPoint(100, 0));
+        CHECK(pixel() == QColor("#57adff"));
+        CHECK(rollDoc.track().find(4)->tick == 480);
+        QTest::mouseMove(&piano, edge);
+        CHECK(pixel() == original);
+        QTest::mouseMove(&piano, edge + QPoint(50, 0));
+        CHECK(pixel() == QColor("#57adff"));
+        QTest::mouseRelease(&piano, Qt::LeftButton, Qt::NoModifier, edge + QPoint(50, 0));
+        CHECK(rollDoc.track().find(3)->length == 480 && rollDoc.track().find(4)->tick == 720);
+        QTest::keyClick(&piano, Qt::Key_Right);
+        CHECK(rollDoc.track().find(3)->tick == 360 && rollDoc.track().find(4)->tick == 840);
+        QTest::keyClick(&piano, Qt::Key_Right);
+        CHECK(!rollDoc.track().find(4) && rollDoc.track().find(2)->length == 960);
+        for (int i = 0; i < 4; ++i)
+            rollDoc.undo();
+        CHECK(rollDoc.score == score);
+    }
     MainWindow window;
     window.show();
     if (argc > 1)
@@ -51,8 +140,18 @@ int main(int argc, char **argv)
         auto engine = staff->findChild<MuseEngraving *>();
         CHECK(engine);
         QSignalSpy failures(engine, &MuseEngraving::failed);
-        CHECK(QTest::qWaitFor([&] { return engine->ready() || !failures.isEmpty(); }, 30000));
-        CHECK(engine->ready());
+        CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
+        CHECK(engine->current());
+        if (argc == 1)
+        {
+            doc->locate(0, 0, true);
+            QTest::keyClick(staff, Qt::Key_3);
+            CHECK(engine->ready() && !engine->current());
+            doc->undo();
+            CHECK(engine->ready());
+            CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
+            CHECK(engine->current());
+        }
         if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
             staff->grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".engraved.png");
         int x = qRound(engine->x(0, 0) * .67);
@@ -65,8 +164,8 @@ int main(int argc, char **argv)
                 pageAction = a;
         CHECK(pageAction);
         pageAction->trigger();
-        CHECK(QTest::qWaitFor([&] { return engine->ready() || !failures.isEmpty(); }, 30000));
-        CHECK(engine->ready() && engine->starts().size() == 1);
+        CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
+        CHECK(engine->current() && engine->starts().size() == 1);
         if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
             staff->grab(QRect(0, 0, qMin(2200, staff->width()), staff->height()))
                 .save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".linear.png");
@@ -90,16 +189,16 @@ int main(int argc, char **argv)
             QTest::qWait(700);
             doc->undo();
             CHECK(doc->track().notes.first().pitch == 64);
-            CHECK(QTest::qWaitFor([&] { return engine->ready() || !failures.isEmpty(); }, 30000));
-            CHECK(engine->ready());
+            CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
+            CHECK(engine->current());
             int zoomX = qRound(engine->x(0, 0) * 1.005);
             QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(zoomX, 89));
             CHECK(doc->selection.size() == 1 && doc->pitch == 64);
             (*zoom)->setValue(normal);
             for (auto a : window.findChildren<QAction *>())
-                if (a->text() == "MuseScore engraving")
-                    a->trigger();
-            CHECK(!engine->ready());
+                CHECK(a->text() != "MuseScore engraving");
+            CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
+            CHECK(engine->current());
         }
     }
     auto studio = window.findChild<QDockWidget *>("studio");
@@ -121,9 +220,11 @@ int main(int argc, char **argv)
     CHECK(!navigation->isVisible());
     auto prompt = window.findChild<QPlainTextEdit *>("chatPrompt");
     CHECK(prompt && prompt->isVisible());
+    const auto scoreBeforePrompt = doc->score;
+    const bool dirtyBeforePrompt = doc->dirty();
     prompt->setFocus();
     QTest::keyClicks(prompt, "r f l q");
-    CHECK(prompt->toPlainText() == "r f l q" && !doc->dirty());
+    CHECK(prompt->toPlainText() == "r f l q" && doc->dirty() == dirtyBeforePrompt && doc->score == scoreBeforePrompt);
     prompt->clear();
     if (qEnvironmentVariableIsSet("MT_TEST_EDIT"))
     {
@@ -230,6 +331,35 @@ int main(int argc, char **argv)
         window.close();
         return 0;
     }
+    {
+        Document tabDoc;
+        Display tabDisplay;
+        Canvas tabCanvas(tabDoc, tabDisplay, View::Staff);
+        tabDoc.locate(0, 1, true);
+        QTest::keyClick(&tabCanvas, Qt::Key_5);
+        tabDoc.locate(quarter, 1, true);
+        QTest::keyClick(&tabCanvas, Qt::Key_7);
+        tabDoc.locate(quarter / 2, 1, true);
+        QTest::keyClick(&tabCanvas, Qt::Key_1, Qt::KeypadModifier);
+        QTest::qWait(700);
+        QTest::keyClick(&tabCanvas, Qt::Key_2, Qt::KeypadModifier);
+        CHECK(tabDoc.track().notes.size() == 3);
+        CHECK(tabDoc.track().notes.first().length == quarter / 2);
+        CHECK(tabDoc.track().notes[1].tick == quarter && tabDoc.track().notes[1].pitch == 66);
+        CHECK(tabDoc.track().notes.last().length == quarter / 2 && tabDoc.pitch == 71);
+        tabDoc.undo();
+        CHECK(tabDoc.track().notes.size() == 2 && tabDoc.track().notes.first().length == quarter);
+        tabDoc.locate(0, 1, true);
+        QTest::keyClick(&tabCanvas, Qt::Key_2);
+        QTest::keyClick(&tabCanvas, Qt::Key_4);
+        CHECK(tabDoc.track().notes.size() == 2 && tabDoc.track().notes.first().pitch == 83);
+        tabDoc.undo();
+        CHECK(tabDoc.track().notes.first().pitch == 64);
+        QTest::keyClick(&tabCanvas, Qt::Key_1);
+        tabDoc.locate(quarter, 1, true);
+        QTest::keyClick(&tabCanvas, Qt::Key_2);
+        CHECK(tabDoc.pitch == 61);
+    }
     auto trigger = [&](QString name) {
         for (auto a : window.findChildren<QAction *>())
             if (a->text() == name)
@@ -284,6 +414,21 @@ int main(int argc, char **argv)
         CHECK(rhythm.notes.size() == 9 && rhythm.notes[7].tie && rhythm.notes[8].tick == 1920);
         CHECK(rhythm.notes[7].id == rhythm.notes[8].id && rhythm.rests.contains(2160));
         Canvas surface(sample, display, View::Staff);
+        // At narrow widths a low note should expand just its own system.
+        Display narrow = display;
+        narrow.viewportWidth = 420;
+        Canvas wrapped(sample, narrow, View::Staff);
+        int normal = wrapped.height();
+        auto &notes = sample.track().notes;
+        notes.first().pitch = 28;
+        wrapped.resizeContent();
+        int extra = wrapped.height() - normal;
+        CHECK(extra > 0);
+        notes.last().pitch = 28; // tied into the next system
+        wrapped.resizeContent();
+        CHECK(wrapped.height() == normal + 2 * extra);
+        notes.first().pitch = 64;
+        notes.last().pitch = 71;
         int rowHeight = surface.height() / 2;
         QTest::mousePress(&surface, Qt::LeftButton, Qt::NoModifier, QPoint(121, 116));
         QTest::mouseRelease(&surface, Qt::LeftButton, Qt::NoModifier, QPoint(121, rowHeight + 116));
@@ -313,11 +458,12 @@ int main(int argc, char **argv)
     }
 
     doc->change([&] { doc->score.appendBar(); });
-    CHECK(staff->height() == 2 * oneRow);
-    QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(106, oneRow + 135));
+    const int twoRows = staff->height();
+    CHECK(twoRows > oneRow && twoRows < 2 * oneRow);
+    QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(106, oneRow + 116));
     CHECK(doc->tick == 16 * quarter && doc->tab && doc->string == 0);
     CHECK(trigger("Page layout") && staff->height() == oneRow);
-    CHECK(trigger("Page layout") && staff->height() == 2 * oneRow);
+    CHECK(trigger("Page layout") && staff->height() == twoRows);
     CHECK(trigger("Light theme"));
     if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
         window.grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".light.png");
@@ -329,6 +475,62 @@ int main(int argc, char **argv)
     CHECK(doc->track().notes.first().pitch == 76);
     doc->undo();
     CHECK(doc->track().notes.first().pitch == 64);
+    doc->locate(0, 0, true);
+    staff->setFocus();
+    const Score opening = doc->score;
+    QTest::keyClick(staff, Qt::Key_Down, Qt::AltModifier);
+    CHECK(doc->string == 1 && doc->pitch == 64);
+    CHECK(doc->track().notes.size() == opening.tracks.first().notes.size() - 1);
+    doc->undo();
+    CHECK(doc->score == opening && doc->string == 0);
+    doc->locate(quarter, 0, true);
+    CHECK(doc->selection.size() == 1);
+    int melodyId = *doc->selection.begin();
+    // Route through the focused window, as Windows does after a track-tab click.
+    auto tabBar = window.findChild<QTabBar *>();
+    CHECK(tabBar);
+    tabBar->setFocus();
+    CHECK(!staff->hasFocus());
+    QTest::keyClick(window.windowHandle(), Qt::Key_Down, Qt::AltModifier);
+    CHECK(doc->string == 1 && doc->track().find(melodyId)->string == 1);
+    CHECK(doc->pitch == 64 && doc->track().fret(doc->pitch, doc->string) == 5);
+    QTest::keyClick(staff, Qt::Key_Up, Qt::AltModifier);
+    CHECK(doc->string == 0 && doc->pitch == 64);
+    QTest::keyClick(staff, Qt::Key_Up, Qt::AltModifier);
+    CHECK(doc->string == 0 && doc->pitch == 64);
+    QTest::keyClick(staff, Qt::Key_Up, Qt::AltModifier | Qt::ShiftModifier);
+    CHECK(doc->pitch == 65);
+    doc->undo();
+    CHECK(doc->pitch == 64);
+    QTest::keyClick(staff, Qt::Key_P);
+    CHECK(doc->track().find(melodyId)->technique == "Palm mute");
+    doc->undo();
+    QTest::keyClick(staff, Qt::Key_L);
+    CHECK(doc->track().find(melodyId)->tie);
+    doc->undo();
+    QTest::keyClick(staff, Qt::Key_2, Qt::ControlModifier);
+    CHECK(doc->voice == 2 && doc->selection.isEmpty());
+    QTest::keyClick(staff, Qt::Key_1, Qt::ControlModifier);
+    CHECK(doc->voice == 1 && !doc->selection.isEmpty());
+    QTest::keyClick(staff, Qt::Key_Insert);
+    CHECK(doc->score.bars.size() == 5 && doc->track().find(melodyId)->tick == 5 * quarter);
+    QTest::keyClick(staff, Qt::Key_Delete, Qt::ControlModifier);
+    CHECK(doc->score.bars.size() == 4 && doc->track().find(melodyId)->tick == quarter);
+    doc->undo();
+    doc->undo();
+    doc->locate(quarter, 0, true);
+    QTest::keyClick(staff, Qt::Key_Insert, Qt::ControlModifier);
+    CHECK(doc->track().find(melodyId)->tick == 2 * quarter);
+    QTest::keyClick(staff, Qt::Key_Delete, Qt::ShiftModifier);
+    CHECK(doc->track().find(melodyId)->tick == quarter);
+    doc->undo();
+    doc->undo();
+    QTest::keyClick(staff, Qt::Key_Up, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(doc->pitch == 65);
+    QTest::keyClick(staff, Qt::Key_Up, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(doc->pitch == 67);
+    doc->undo();
+    doc->undo();
     QPoint pos(806, Canvas::row(65) + 9);
     QTest::mouseDClick(roll, Qt::LeftButton, Qt::NoModifier, pos);
     CHECK(doc->selection.size() == 1);
@@ -456,4 +658,30 @@ int main(int argc, char **argv)
     CHECK(!restored.findChild<QDockWidget *>("studio")->isVisible());
     CHECK(restored.findChild<QPushButton *>("section")->isChecked());
     restored.close();
+    QSettings recentSettings(QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor");
+    const QString project = dir.filePath("editor.mt");
+    const QString missing = dir.filePath("missing.mt");
+    QStringList history{project, missing};
+    for (int i = 0; i < 8; ++i)
+        history.append(dir.filePath(QString("old%1.mt").arg(i)));
+    recentSettings.setValue("recentProjects", history);
+    recentSettings.sync();
+    MainWindow recentWindow;
+    recentWindow.show();
+    QTest::qWait(60);
+    QMenu *recentMenu = nullptr;
+    for (auto menu : recentWindow.findChildren<QMenu *>())
+        if (menu->title() == "Open Recent")
+            recentMenu = menu;
+    CHECK(recentMenu && recentMenu->actions().size() == 12);
+    CHECK(recentMenu->actions()[0]->isEnabled() && !recentMenu->actions()[1]->isEnabled());
+    auto recentDoc = recentWindow.findChild<Document *>();
+    recentMenu->actions()[0]->trigger();
+    CHECK(recentDoc->path == project);
+    CHECK(recentMenu->actions().size() == 12);
+    recentMenu->actions().last()->trigger();
+    recentSettings.sync();
+    CHECK(recentSettings.value("recentProjects").toStringList().isEmpty());
+    CHECK(!recentMenu->actions().last()->isEnabled());
+    recentWindow.close();
 }

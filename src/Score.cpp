@@ -401,6 +401,49 @@ QByteArray Score::json() const
         .toJson(QJsonDocument::Compact);
 }
 
+// A written tie continues one attack. Keep only its head in the editable track.
+static void joinWrittenTies(Track &track)
+{
+    auto &notes = track.notes;
+    if (std::none_of(notes.cbegin(), notes.cend(), [](const Note &n) { return n.tie; }))
+        return;
+
+    // Index by end time as well as fingering so rests and unisons stay independent.
+    using Key = std::tuple<int, int, int, int>;
+    QMap<Key, int> pending;
+    QVector<int> order;
+    for (int i = 0; i < notes.size(); ++i)
+        order.append(i);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return notes[a].tick < notes[b].tick; });
+    QSet<int> absorbed;
+    for (int index : order)
+    {
+        const Note &part = notes[index];
+        auto prior = pending.find({part.tick, part.voice, part.pitch, part.string});
+        int headIndex = index;
+        if (prior != pending.end())
+        {
+            headIndex = prior.value();
+            pending.erase(prior);
+            Note &head = notes[headIndex];
+            head.length = part.tick + part.length - head.tick;
+            head.gate = qMax(1, part.start() + part.duration() - head.start()) - head.length;
+            if (head.sourceTick >= 0)
+            {
+                int end = part.sourceTick >= 0 ? part.sourceTick + part.sourceLength : part.start() + part.duration();
+                head.sourceLength = qMax(1, end - head.sourceTick);
+            }
+            head.tie = part.tie;
+            head.locked |= part.locked;
+            head.edited |= part.edited;
+            absorbed.insert(part.id);
+        }
+        if (part.tie)
+            pending.insert({part.tick + part.length, part.voice, part.pitch, part.string}, headIndex);
+    }
+    notes.removeIf([&](const Note &n) { return absorbed.contains(n.id); });
+}
+
 Score Score::parse(const QByteArray &bytes)
 {
     auto root = QJsonDocument::fromJson(bytes).object();
@@ -480,6 +523,9 @@ Score Score::parse(const QByteArray &bytes)
         throw std::runtime_error(error.toStdString());
     score.rebuild();
     require(score.end() <= maxTick);
+    for (auto &track : score.tracks)
+        joinWrittenTies(track);
+    require(score.validate().isEmpty());
     return score;
 }
 } // namespace mt
