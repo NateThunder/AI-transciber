@@ -2,9 +2,11 @@
 
 Windows desktop music editor in C++20 and Qt 6 Widgets.
 
-[![MT Application showing notation, guitar TAB and the piano roll](docs/demo.jpg)](https://raw.githubusercontent.com/NateThunder/AI-transciber/main/docs/demo.mp4)
+## Demo
 
-[▶ Watch the 58-second demo](https://raw.githubusercontent.com/NateThunder/AI-transciber/main/docs/demo.mp4)
+[![MT Application playing a score with guitar TAB and piano roll](docs/demo.gif)](https://cdn.jsdelivr.net/gh/NateThunder/AI-transciber@f9c762c/docs/watch.mp4)
+
+[Watch with sound (58 seconds)](https://cdn.jsdelivr.net/gh/NateThunder/AI-transciber@f9c762c/docs/watch.mp4) · [Download original MP4](https://raw.githubusercontent.com/NateThunder/AI-transciber/main/docs/demo.mp4)
 
 See [MT architecture](ARCHITECTURE.md) for score playback and platform support.
 
