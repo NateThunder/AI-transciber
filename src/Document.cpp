@@ -4,6 +4,7 @@ namespace mt
 {
 void Document::replace(Score data, QString filename, bool imported)
 {
+    emit replaced();
     score = std::move(data);
     path = filename;
     part = tick = string = 0;

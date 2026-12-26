@@ -16,3 +16,10 @@
 - Verify that the shortcut target, working directory and executable match the latest tested build before reporting the task complete.
 - Tell the user that the desktop application is updated. If an older instance is still running, tell them to reopen MT Application using the desktop shortcut.
 - If building, testing or deployment fails, report the specific failure and which version the shortcut currently opens.
+
+## One-click Windows setup requirements
+
+- Install or detect Git, Visual Studio 2022 C++ tools and Windows SDK, CMake, Ninja, Qt 6.12 MSVC 2022 x64 (Widgets, Multimedia, SVG, Network and Test), MuseScore Studio 4, FFmpeg and Python with mido and PyGuitarPro.
+- Include the complete Local Score transcription backend: Python 3.11, its separate SheetSage2 and full-band environments, mt3-infer, yt-dlp, TabSampler, Demucs, Basic Pitch and the MERT-v2, SheetSage2 and YourMT3 weights. Let users choose the installation drive and folder. Ask before enabling WSL2 or installing Ubuntu.
+- AMD GPU acceleration uses the Vulkan SDK (installed version 1.4.370.0) and the GGML Vulkan build of yue2.cpp. The current Radeon 780M uses the Vulkan0 device. Install or detect Vulkan, verify the available GPU backend, and retain a CPU fallback. Configure MT_YUE2_DIR to the runtime folder containing the CPU and Vulkan builds and their GGUF models. The existing Local Score Python PyTorch environments use CPU builds.
+- Include the YuE2 runtime and its model dependencies for the AI Arrangement feature where applicable. The browser development toolchain additionally uses Node.js/npm, the Qt 6.12 wasm_singlethread kit and Emscripten 5.0.5.

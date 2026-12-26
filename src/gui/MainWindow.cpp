@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include "Transport.h"
 #include "Studio.h"
+#include "Arrangement.h"
+#include "AgentPanel.h"
 #include "Tuning.h"
 using namespace mt;
 
@@ -32,6 +34,20 @@ class Workspace : public QObject
     QLabel *status = new QLabel;
     QAction *play = nullptr, *back = nullptr, *forward = nullptr, *original = nullptr;
     QSettings settings{QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor"};
+    QAction *arrange = nullptr, *cancelRender = nullptr;
+    QPushButton *sound = new QPushButton("Sound: MIDI");
+    QAction *soundAction = nullptr;
+    QToolButton *transcribeButton = nullptr;
+    QProcess renderer;
+    Track pendingSource;
+    QVector<int> renderBoundaries;
+    QTimer renderTimer;
+    QElapsedTimer renderElapsed;
+    QLabel *renderStatus = new QLabel;
+    QProgressBar *renderProgress = new QProgressBar;
+    QString renderStage;
+    qint64 renderLogOffset = 0;
+    QByteArray renderLogPending;
     int mode = -1;
     bool syncingScroll = false;
     explicit Workspace(MainWindow *parent) : QObject(parent), window(parent)
@@ -53,7 +69,7 @@ class Workspace : public QObject
         view.light = settings.value("light", false).toBool();
         view.zoom = qBound(45, settings.value("zoom", 100).toInt(), 320);
         view.labels = settings.value("labels", 0).toInt();
-        window->installEventFilter(this);
+        qApp->installEventFilter(this);
         dock->setObjectName("pianoRoll");
         window->setCentralWidget(tabs);
         window->setMinimumSize(820, 610);
@@ -64,7 +80,6 @@ class Workspace : public QObject
         column->setContentsMargins(0, 0, 0, 0);
         scoreArea = area(staff);
         scoreArea->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-        scoreArea->viewport()->installEventFilter(this);
         for (auto canvas : {staff, roll, lane})
             canvas->resizeContent();
 
@@ -100,8 +115,56 @@ class Workspace : public QObject
                 other->horizontalScrollBar()->setValue(staff->linkedScroll(x, a == scoreArea));
             });
         setupMenus();
+        connect(&d, &Document::replaced, this, [this] { renderBoundaries.clear(); });
+        renderTimer.setInterval(500);
+        connect(&renderTimer, &QTimer::timeout, this, [this] { updateRenderProgress(); });
+        connect(&renderer, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+            {
+                arrange->setEnabled(true);
+                cancelRender->setVisible(false);
+                finishRenderIndicator("YuE2 failed to start");
+                d.report("YuE2 could not start. Check MT_YUE2_DIR. MIDI is available.");
+            }
+        });
+        connect(&renderer, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exit) {
+            arrange->setEnabled(true);
+            cancelRender->setVisible(false);
+            QDir folder(renderer.workingDirectory());
+            bool ready = exit == QProcess::NormalExit && !code && folder.rename("render.wav", "performance.wav");
+            finishRenderIndicator(ready ? "AI Audio ready" : "YuE2 stopped");
+            if (ready)
+            {
+                if (renderBoundaries != d.score.boundaries)
+                    return d.report("Score changed. YuE2 audio saved to " + folder.filePath("performance.wav"));
+                original->setChecked(false);
+                d.change([&] {
+                    pendingSource.name = "YuE2 Audio";
+                    pendingSource.arrangement = true;
+                    pendingSource.mute = false;
+                    pendingSource.renderPath = folder.filePath("performance.wav");
+                    for (auto &note : pendingSource.notes)
+                        note.id = d.score.nextId++;
+                    d.score.tracks.append(pendingSource);
+                    d.part = d.score.tracks.size() - 1;
+                    d.selection.clear();
+                });
+                if (d.track().renderPath != pendingSource.renderPath)
+                    return;
+                tabs->setCurrentIndex(0);
+                chooseTrack(d.part);
+            }
+            refresh();
+            if (ready)
+                original->setChecked(true);
+            d.report(ready ? "YuE2 ready. MIDI plays the source notes."
+                           : "YuE2 stopped. MIDI is available. See " + folder.filePath("render.log"));
+        });
         setupHome();
         setupToolbars(toolbar);
+        auto agent = new AgentPanel(d, window);
+        viewMenu->addAction(agent->toggleViewAction());
+        window->findChild<QToolBar *>("transport")->addAction(agent->toggleViewAction());
         studio = new Studio(d, window);
         viewMenu->addAction(studio->toggleViewAction());
         window->findChild<QToolBar *>("transport")->addAction(studio->toggleViewAction());
@@ -109,6 +172,13 @@ class Workspace : public QObject
         setupNavigation();
         setupAppearance();
         window->statusBar()->addWidget(status, 1);
+        renderProgress->setRange(0, 0);
+        renderProgress->setTextVisible(false);
+        renderProgress->setFixedWidth(90);
+        window->statusBar()->addPermanentWidget(renderProgress);
+        window->statusBar()->addPermanentWidget(renderStatus);
+        renderProgress->hide();
+        renderStatus->hide();
         connect(&d, &Document::warning, this,
                 [this](QString message) { window->statusBar()->showMessage(message, 5500); });
         connect(&d, &Document::changed, this, [this] { refresh(); });
@@ -226,8 +296,14 @@ class Workspace : public QObject
         window->setWindowTitle(d.score.title + (d.dirty() ? " *" : "") + " - MT Application");
         back->setEnabled(d.canUndo());
         forward->setEnabled(d.canRedo());
-        original->setEnabled(!d.score.audio.isEmpty());
-        if (d.score.audio.isEmpty())
+        bool available = QFileInfo::exists(transport.audioFile());
+        original->setText(d.track().arrangement ? "AI Audio" : "Original audio");
+        original->setEnabled(available);
+        soundAction->setVisible(true);
+        sound->setText(original->isChecked() && available ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : "Sound: MIDI");
+        sound->setEnabled(available);
+        sound->setToolTip(available ? "Switch between MIDI and recorded audio" : "Audio unavailable or still rendering");
+        if (!available)
             original->setChecked(false);
         int bar = d.score.barAt(d.tick);
         auto b = d.score.bars[bar];
@@ -284,6 +360,22 @@ class Workspace : public QObject
     }
     bool eventFilter(QObject *watched, QEvent *e) override
     {
+        if (play && (e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress))
+        {
+            auto widget = qobject_cast<QWidget *>(watched);
+            auto key = static_cast<QKeyEvent *>(e);
+            if (widget && (widget == window || window->isAncestorOf(widget)) &&
+                !qApp->activeModalWidget() && !qApp->activePopupWidget() &&
+                !qobject_cast<QLineEdit *>(widget) && !qobject_cast<QTextEdit *>(widget) &&
+                !qobject_cast<QPlainTextEdit *>(widget) &&
+                key->key() == Qt::Key_Space && key->modifiers() == Qt::NoModifier)
+            {
+                e->accept();
+                if (e->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                    transport.toggle();
+                return true;
+            }
+        }
         if (e->type() == QEvent::Resize && scoreArea && watched == scoreArea->viewport())
         {
             // Keep wrapping stable when the new layout adds or removes a vertical scrollbar.
@@ -301,6 +393,15 @@ class Workspace : public QObject
         }
         if (watched == window && e->type() == QEvent::Close)
         {
+            if (renderer.state() != QProcess::NotRunning &&
+                QMessageBox::question(window, "AI Arrangement", "Cancel the running YuE2 render and close?",
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            {
+                e->ignore();
+                return true;
+            }
+            if (renderer.state() != QProcess::NotRunning)
+                renderer.kill();
             settings.setValue("workbench", window->saveState(1));
             settings.setValue("activity", pages->currentIndex());
             if (mode == 1)
@@ -456,6 +557,8 @@ class Workspace : public QObject
     {
         if (index < 0)
             return;
+        if (d.part != index && (d.track().arrangement || d.score.tracks.at(index).arrangement))
+            original->setChecked(false);
         d.part = index;
         d.string = 0;
         staff->resizeContent();
@@ -633,6 +736,142 @@ class Workspace : public QObject
         tabs->addTab(home, "Home");
         refreshRecent();
     }
+    void updateRenderProgress()
+    {
+        QFile log(QDir(renderer.workingDirectory()).filePath("render.log"));
+        if (log.open(QIODevice::ReadOnly) && log.seek(renderLogOffset))
+        {
+            renderLogPending += log.readAll();
+            renderLogOffset = log.pos();
+            int end;
+            while ((end = renderLogPending.indexOf('\n')) >= 0)
+            {
+                QString line = QString::fromUtf8(renderLogPending.left(end)).trimmed();
+                renderLogPending.remove(0, end + 1);
+                static const QRegularExpression step(R"(^\[NAR\] Step (\d+/\d+))");
+                static const QRegularExpression token(R"(^\[AR\] Semantic (\d+/\d+))");
+                auto acoustic = step.match(line);
+                auto semantic = token.match(line);
+                if (acoustic.hasMatch())
+                    renderStage = "Synthesizing " + acoustic.captured(1);
+                else if (semantic.hasMatch())
+                    renderStage = "Music tokens " + semantic.captured(1);
+                else if (line.startsWith("[NAR] Song") && line.contains("frames"))
+                    renderStage = "Loading synthesis model";
+                else if (line.startsWith("[AR]"))
+                    renderStage = "Generating music tokens";
+                else if (line.startsWith("[VAE]") || line.startsWith("[Load] VAE"))
+                    renderStage = "Decoding audio";
+                else if (line.startsWith("[WAV]"))
+                    renderStage = "Saving audio";
+            }
+        }
+        auto seconds = renderElapsed.elapsed() / 1000;
+        renderStatus->setText(QString("YuE2: %1  %2:%3").arg(renderStage).arg(seconds / 60)
+                                  .arg(seconds % 60, 2, 10, QChar('0')));
+    }
+
+    void finishRenderIndicator(const QString &message)
+    {
+        renderTimer.stop();
+        renderProgress->hide();
+        renderStatus->setText(message);
+    }
+
+    void arrangeMusic()
+    {
+        QDialog dialog(window);
+        dialog.setWindowTitle("AI Arrangement");
+        QFormLayout form(&dialog);
+        QDir runtime(qEnvironmentVariable("MT_YUE2_DIR", QCoreApplication::applicationDirPath() +
+                                            "/../../../Music AI/runtimes/yue2.cpp"));
+        QComboBox scope, style, backend;
+        const bool hasVulkan = QFileInfo::exists(runtime.filePath("build-vulkan/Release/yue-synth.exe"));
+        if (hasVulkan)
+            backend.addItem("GPU (Vulkan)", "Vulkan0");
+        backend.addItem("CPU", "CPU");
+        int savedBackend = backend.findData(settings.value("yueBackend", "Vulkan0"));
+        if (savedBackend >= 0)
+            backend.setCurrentIndex(savedBackend);
+        scope.addItems({"Whole song", "Selected notes", "Import audio..."});
+        scope.setCurrentIndex(d.selection.size() > 1 ? 1 : 0);
+        style.addItems({"Fingerstyle", "Jazz", "Classical", "Blues", "Flamenco"});
+        QLineEdit prompt;
+        prompt.setPlaceholderText("e.g. warm nylon strings, sparse bass");
+        QSlider creativity(Qt::Horizontal);
+        creativity.setRange(0, 100);
+        creativity.setValue(45);
+        QLabel amount;
+        auto updateAmount = [&] { amount.setText(QString("Creativity  %1%").arg(creativity.value())); };
+        connect(&creativity, &QSlider::valueChanged, &dialog, updateAmount);
+        updateAmount();
+        form.addRow("Source", &scope);
+        form.addRow("Guitar style", &style);
+        form.addRow("Render device", &backend);
+        form.addRow("Prompt", &prompt);
+        form.addRow(&amount, &creativity);
+        QLabel hint("YuE2 uses the current track and score chords. The audio track appears when rendering finishes.");
+        hint.setWordWrap(true);
+        form.addRow(&hint);
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto ok = buttons.button(QDialogButtonBox::Ok);
+        ok->setText("Arrange");
+        connect(&scope, &QComboBox::currentIndexChanged, &dialog, [&](int index) {
+            ok->setText(index == 2 ? "Open transcription" : "Arrange");
+            hint.setText(index == 2 ? "Create a lead sheet, open it in MT, then choose AI Arrangement."
+                                    : "YuE2 uses the current track and score chords. The audio track appears when rendering finishes.");
+        });
+        form.addRow(&buttons);
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        dialog.resize(420, dialog.sizeHint().height());
+        if (!dialog.exec())
+            return;
+        if (scope.currentIndex() == 2)
+        {
+            if (!transcribeButton->isChecked())
+                transcribeButton->click();
+            studio->chooseAudio();
+            return;
+        }
+        if (d.track().drums || d.track().notes.isEmpty() || (scope.currentIndex() && d.selection.isEmpty()))
+            return d.report("Choose a pitched track with notes or select a passage first.");
+        auto description = style.currentText() + ", " + prompt.text().trimmed();
+        pendingSource = renderSource(d.track(), scope.currentIndex() ? d.selection : QSet<int>{});
+        renderBoundaries = d.score.boundaries;
+        auto request = renderRequest(d.score, pendingSource, description, creativity.value());
+        if (request.isEmpty())
+            return d.report("No playable notes in this passage.");
+        QDir folder(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) +
+                    "/Arrangements/" + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (!folder.mkpath("."))
+            return d.report("Cannot create the arrangement folder.");
+        QFile file(folder.filePath("request.json"));
+        auto bytes = QJsonDocument(request).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.flush())
+            return d.report(file.errorString());
+        file.close();
+        renderer.setWorkingDirectory(folder.absolutePath());
+        renderer.setStandardErrorFile(folder.filePath("render.log"));
+        arrange->setEnabled(false);
+        cancelRender->setVisible(true);
+        renderLogOffset = 0;
+        renderLogPending.clear();
+        QString device = backend.currentData().toString();
+        settings.setValue("yueBackend", device);
+        renderStage = "Loading model (" + backend.currentText() + ")";
+        renderElapsed.start();
+        renderStatus->show();
+        renderProgress->show();
+        updateRenderProgress();
+        renderTimer.start();
+        renderer.start(runtime.absoluteFilePath(device == "Vulkan0" ? "build-vulkan/Release/yue-synth.exe" : "build/Release/yue-synth.exe"),
+                       {"--device", device, "--model", runtime.absoluteFilePath("YuE2-3B-Q5_K_M.gguf"),
+                        "--vae", runtime.absoluteFilePath("YuE2-Vae-F32.gguf"),
+                        "--request", "request.json", "--out", "render.wav", "--max-seq",
+                        request["duration"].toDouble() < 60 ? "4096" : "16384"});
+    }
+
     void setupMenus()
     {
         auto file = window->menuBar()->addMenu("&File");
@@ -810,6 +1049,9 @@ class Workspace : public QObject
                 d.editNotes([&](Note &n) { n.velocity = value; });
         });
         auto track = window->menuBar()->addMenu("&Track");
+        arrange = action(track, "AI Arrangement...", {}, [this] { arrangeMusic(); });
+        cancelRender = track->addAction("Cancel YuE2 render", this, [this] { renderer.kill(); });
+        cancelRender->setVisible(false);
         action(track, "Add track...", QKeySequence("Ctrl+Shift+Ins"), [this] { instrument(true); });
         action(track, "Instrument and tuning...", {}, [this] { instrument(false); });
         action(track, "Mute / unmute", {}, [this] { d.change([&] { d.track().mute = !d.track().mute; }); });
@@ -841,8 +1083,8 @@ class Workspace : public QObject
         original = action(playback, "Original audio", {}, [] {});
         original->setCheckable(true);
         connect(original, &QAction::toggled, this, [this](bool value) {
-            transport.stop();
-            transport.original = value;
+            transport.switchAudio(value);
+            sound->setText(value ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : "Sound: MIDI");
         });
     }
     QAction *rewindAction = nullptr, *stopAction = nullptr;
@@ -1030,7 +1272,7 @@ class Workspace : public QObject
             for (auto tool : toolbar->actions())
             {
                 if (tool->isSeparator() || tool->text().isEmpty() || tool == play || tool == back ||
-                    tool == forward)
+                    tool == forward || tool == cancelRender || tool == arrange)
                     continue;
                 auto item = menu->addAction(tool->text());
                 auto key = "toolbar/" + toolbar->windowTitle() + "/" + tool->text();
@@ -1114,12 +1356,12 @@ class Workspace : public QObject
             return button;
         };
         auto explorerButton = activity("Explorer", 0xe8b7);
-        auto transcribeButton = activity("Transcription", 0xe8d6);
+        transcribeButton = activity("Transcription", 0xe8d6);
         for (auto button : {explorerButton, transcribeButton})
         {
             int index = button == explorerButton ? 0 : 1;
             button->setCheckable(true);
-            connect(button, &QToolButton::clicked, this, [this, index, button, explorerButton, transcribeButton] {
+            connect(button, &QToolButton::clicked, this, [this, index, button, explorerButton] {
                 if (navigation->isVisible() && pages->currentIndex() == index)
                 {
                     navigation->hide();
@@ -1157,6 +1399,7 @@ class Workspace : public QObject
         rewindAction = bar->addAction("Start", &transport, &Transport::rewind);
 
         bar->addAction(play);
+        soundAction = bar->addWidget(sound);
         stopAction = bar->addAction("Stop", &transport, &Transport::stop);
         auto loop = bar->addAction("Loop");
         loop->setShortcut(QKeySequence("F9"));
@@ -1526,6 +1769,12 @@ class Workspace : public QObject
         strip->setObjectName("trackStrip");
         strip->setMovable(true);
         window->addToolBar(Qt::BottomToolBarArea, strip);
+        strip->addAction(arrange);
+        strip->addAction(cancelRender);
+        sound->setMinimumWidth(110);
+        sound->setAccessibleName("Arrangement playback");
+        connect(sound, &QPushButton::clicked, this, [this] { original->setChecked(!original->isChecked()); });
+
         strip->addAction("+ Track", this, [this] { instrument(true); });
         strip->addAction("Instrument", this, [this] { instrument(false); });
         mute = strip->addAction("Mute", this, [this] { d.change([this] { d.track().mute = !d.track().mute; }); });

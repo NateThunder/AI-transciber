@@ -50,6 +50,7 @@ class Document : public QObject
         emit warning(message);
     }
   signals:
+    void replaced();
     void changed();
     void moved();
     void warning(QString);

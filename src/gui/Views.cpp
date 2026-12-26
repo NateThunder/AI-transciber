@@ -1461,7 +1461,7 @@ void Canvas::mouseMoveEvent(QMouseEvent *e)
             dragNotes = std::move(preview.notes);
             layoutUnisons(dragNotes);
         }
-        if (kind == View::Roll && drag == Move && e->buttons().testFlag(Qt::LeftButton))
+        if (kind == View::Roll && drag == Move)
         {
             if (auto note = d.track().find(grabbed))
             {
@@ -1636,6 +1636,11 @@ void Canvas::keyPressEvent(QKeyEvent *e)
     const bool vertical = key == Qt::Key_Up || key == Qt::Key_Down;
     const bool horizontal = key == Qt::Key_Left || key == Qt::Key_Right;
     const int step = key == Qt::Key_Up || key == Qt::Key_Left ? -1 : 1;
+    auto auditionSelection = [&] {
+        if (!d.selection.isEmpty())
+            if (auto note = d.track().find(*d.selection.begin()))
+                emit d.preview(note->pitch, note->velocity);
+    };
     if (digit < 0 || digit > 9 || mods)
         digits.invalidate();
     if (vertical && (mods == Qt::AltModifier || mods == (Qt::AltModifier | Qt::ShiftModifier)
@@ -1658,6 +1663,7 @@ void Canvas::keyPressEvent(QKeyEvent *e)
                 return d.report("Outside the playable range.");
         }
         d.editNotes([&](Note &n) { n.pitch = targetPitch(n); });
+        auditionSelection();
         focusNote();
         return;
     }
@@ -1878,6 +1884,7 @@ void Canvas::keyPressEvent(QKeyEvent *e)
                     n.pitch = qBound(0, n.pitch + (key == Qt::Key_Up ? 1 : -1), 127);
             }
         });
+        auditionSelection();
         focusNote();
     }
     else if (key == Qt::Key_Tab || key == Qt::Key_Backtab)
@@ -1903,6 +1910,7 @@ void Canvas::keyPressEvent(QKeyEvent *e)
                     d.score.appendBar();
             });
         d.locate(t, d.tab ? d.string : d.pitch, d.tab);
+        auditionSelection();
         focusNote();
     }
     else if (kind == View::Staff && (key == Qt::Key_Home || key == Qt::Key_End))
@@ -1919,6 +1927,7 @@ void Canvas::keyPressEvent(QKeyEvent *e)
     {
         int delta = key == Qt::Key_Up ? 1 : -1;
         d.locate(d.tick, d.tab ? d.string - delta : d.pitch + delta, d.tab);
+        auditionSelection();
     }
     else if (digit >= 0 && digit <= 9 && d.tab && d.track().guitar)
     {

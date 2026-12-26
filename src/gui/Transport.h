@@ -14,6 +14,8 @@ class Transport : public QObject
     ~Transport();
     void audition(int pitch, int program, int velocity = 90, bool drums = false);
     void toggle();
+    void switchAudio(bool enabled);
+    QString audioFile() const;
     void stop();
     void rewind();
     bool written = false, original = false, loop = false;
@@ -31,6 +33,7 @@ class Transport : public QObject
     Display &v;
     void *device = nullptr;
     QMediaPlayer player;
+    double renderDuration = 0, renderOffset = 0;
     QSoundEffect beatClick, accentClick;
     QVector<QPair<double, bool>> clicks;
     int clickCursor = 0;

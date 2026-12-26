@@ -6,7 +6,7 @@ if(EMSCRIPTEN)
     add_compile_options(-fexceptions)
     add_link_options(-fexceptions)
 else()
-    find_package(Qt6 REQUIRED COMPONENTS Multimedia)
+    find_package(Qt6 REQUIRED COMPONENTS Multimedia Network)
 endif()
 if(MSVC)
     add_compile_options(/MP /utf-8)
@@ -21,6 +21,8 @@ if(EMSCRIPTEN)
     return()
 endif()
 add_library(mt_editor STATIC
+    src/gui/AgentPanel.cpp
+    src/gui/Arrangement.cpp
     src/gui/MainWindow.cpp
     src/gui/MainWindow.h
     src/gui/Views.cpp
@@ -31,7 +33,7 @@ add_library(mt_editor STATIC
     src/gui/Studio.cpp
     src/gui/Studio.h
 )
-target_link_libraries(mt_editor PUBLIC Qt6::Widgets Qt6::Multimedia Qt6::Svg mt_score winmm)
+target_link_libraries(mt_editor PUBLIC Qt6::Widgets Qt6::Multimedia Qt6::Svg Qt6::Network mt_score winmm)
 qt_add_executable(MTApplication WIN32 src/main.cpp src/gui/mt.rc)
 qt_add_resources(MTApplication "icons" PREFIX "/" BASE "src/gui" FILES src/gui/mt.ico)
 set_target_properties(MTApplication PROPERTIES OUTPUT_NAME "MT Application")

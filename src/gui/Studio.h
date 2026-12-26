@@ -13,6 +13,7 @@ class Studio : public QDockWidget
     ~Studio() override;
     bool confirmClose();
     void refreshTunings();
+    void chooseAudio();
     QWidget *transcriptionPage;
   signals:
     void openScore(QString path);

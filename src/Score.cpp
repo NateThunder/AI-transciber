@@ -415,6 +415,8 @@ QByteArray Score::json() const
                                  {"guitar", t.guitar},
                                  {"drums", t.drums},
                                  {"mute", t.mute},
+                                 {"arrangement", t.arrangement},
+                                 {"renderPath", t.renderPath},
                                  {"capo", t.capo},
                                  {"partialCapo", t.partialCapo}, {"partialMask", t.partialMask},
                                  {"flats", t.flats}, {"bass", t.bass},
@@ -521,6 +523,8 @@ Score Score::parse(const QByteArray &bytes)
         t.guitar = obj["guitar"].toBool(true);
         t.drums = obj["drums"].toBool();
         t.mute = obj["mute"].toBool();
+        t.arrangement = obj["arrangement"].toBool();
+        t.renderPath = obj["renderPath"].toString();
         t.capo = obj["capo"].toInt();
         t.low = obj["low"].toInt();
         t.high = obj["high"].toInt(24);
