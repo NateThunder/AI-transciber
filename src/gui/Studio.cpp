@@ -107,6 +107,14 @@ bool Studio::confirmClose()
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 
+void Studio::chooseAudio()
+{
+    auto path = QFileDialog::getOpenFileName(this, "Choose audio", {},
+                                             "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus)");
+    if (!path.isEmpty())
+        source->setText(path);
+}
+
 QWidget *Studio::transcriber()
 {
     auto page = new QWidget;
@@ -132,12 +140,7 @@ QWidget *Studio::transcriber()
     auto audio = new QPushButton("Audio file...");
     auto notation = new QPushButton("Notation folder...");
     controls->addWidget(line(audio, notation));
-    connect(audio, &QPushButton::clicked, this, [this] {
-        auto path = QFileDialog::getOpenFileName(this, "Choose audio", {},
-                                                 "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus)");
-        if (!path.isEmpty())
-            source->setText(path);
-    });
+    connect(audio, &QPushButton::clicked, this, &Studio::chooseAudio);
     connect(notation, &QPushButton::clicked, this, [this] {
         auto path = QFileDialog::getExistingDirectory(this, "Choose notation containing song_melody.mid",
                                                       root + "/LocalScore/results");

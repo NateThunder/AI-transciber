@@ -1,4 +1,6 @@
 #include "gui/MainWindow.h"
+#include "gui/Arrangement.h"
+#include "gui/AgentPanel.h"
 #include "gui/Views.h"
 #include "gui/MuseEngraving.h"
 #include <QTest>
@@ -18,6 +20,40 @@ using namespace mt;
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    {
+        Document doc;
+        doc.replace(Score::study());
+        const auto before = doc.score;
+        auto note = doc.track().notes.first();
+        QJsonObject edit{{"remove", QJsonArray{note.id}},
+                         {"add", QJsonArray{QJsonObject{{"tick", note.tick}, {"length", note.length},
+                              {"pitch", note.pitch}, {"voice", note.voice}, {"velocity", note.velocity}}}}};
+        CHECK(applyAgentEdit(doc, edit).startsWith("Applied"));
+        CHECK(doc.canUndo());
+        CHECK(doc.track().notes.size() == before.tracks.first().notes.size());
+        doc.undo();
+        CHECK(doc.score == before);
+        QJsonObject invalid{{"remove", QJsonArray{}}, {"add", QJsonArray{QJsonObject{{"tick", -1}}}}};
+        CHECK(!applyAgentEdit(doc, invalid).startsWith("Applied"));
+        CHECK(doc.score == before);
+    }
+    {
+        auto score = Score::study();
+        auto source = score.tracks.first();
+        auto guitar = renderSource(source, {8, 9});
+        CHECK(guitar.notes.size() == 2 && guitar.notes.first() == *source.find(8));
+        CHECK(renderSource(source, {}) == source);
+        guitar.arrangement = true;
+        for (auto &note : guitar.notes)
+            note.id = score.nextId++;
+        auto request = renderRequest(score, guitar, "Fingerstyle", 65);
+        CHECK(request["duration"].toDouble() == 1 && request["abc"].toString().contains("\"Em\""));
+        CHECK(arrangementTimeline(score, guitar, 3 * quarter).last().until == 500);
+        guitar.renderPath = "sample.wav";
+        score.tracks.append(guitar);
+        CHECK(score.tracks.first() == source && score.validate().isEmpty());
+        CHECK(Score::parse(score.json()).tracks.last() == guitar);
+    }
     QTemporaryDir dir;
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
@@ -95,6 +131,17 @@ int main(int argc, char **argv)
             QTest::mouseClick(&piano, Qt::LeftButton, Qt::NoModifier, QPoint(x, y + 12));
         CHECK(previews.size() == 2);
         CHECK(previews.last().at(0).toInt() == 64 && previews.last().at(1).toInt() == 63);
+        previews.clear();
+        QTest::keyClick(&piano, Qt::Key_Up);
+        CHECK(previews.size() == 1 && previews.last().at(0).toInt() == 65);
+        QTest::keyClick(&piano, Qt::Key_Right);
+        CHECK(previews.size() == 2 && previews.last().at(0).toInt() == 65);
+        QPoint moved(display.x(240), Canvas::row(65) + 8);
+        QTest::mousePress(&piano, Qt::LeftButton, Qt::NoModifier, moved);
+        previews.clear();
+        QTest::mouseMove(&piano, moved - QPoint(0, 18));
+        CHECK(previews.size() == 1 && previews.last().at(0).toInt() == 66);
+        QTest::mouseRelease(&piano, Qt::LeftButton, Qt::NoModifier, moved - QPoint(0, 18));
         StaffRhythm rhythm;
         score.tracks[0].find(2)->tie = true;
         rhythm.rebuild(score, score.tracks[0]);
@@ -150,6 +197,71 @@ int main(int argc, char **argv)
         });
     QTest::qWait(180);
     auto doc = window.findChild<Document *>();
+    if (qEnvironmentVariableIsSet("MT_TEST_YUE2"))
+    {
+        doc->replace(Score::study());
+        doc->selection = {1, 7, 8, 9};
+        QAction *arrange = nullptr;
+        for (auto action : window.findChildren<QAction *>())
+            if (action->text() == "AI Arrangement..." && !action->isCheckable())
+                arrange = action;
+        CHECK(arrange);
+        QTimer::singleShot(0, [] {
+            if (auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+                dialog->accept();
+        });
+        QSignalSpy warnings(doc, &Document::warning);
+        auto existing = qEnvironmentVariable("MT_TEST_RENDER");
+        if (existing.isEmpty())
+        {
+            arrange->trigger();
+            CHECK(doc->part == 0 && doc->score.tracks.size() == 1 && !arrange->isEnabled());
+            CHECK(QTest::qWaitFor([&] { return arrange->isEnabled(); }, 300000));
+        }
+        else
+        {
+            doc->change([&] {
+                auto track = renderSource(doc->track(), doc->selection);
+                track.arrangement = true;
+                for (auto &note : track.notes)
+                    note.id = doc->score.nextId++;
+                track.renderPath = existing;
+                doc->score.tracks.append(track);
+                doc->part = 1;
+                doc->selection.clear();
+            });
+        }
+        qInfo() << doc->track().renderPath;
+        CHECK(QFileInfo(doc->track().renderPath).size() > 44);
+        QPushButton *sound = nullptr;
+        for (auto box : window.findChildren<QPushButton *>())
+            if (box->accessibleName() == "Arrangement playback")
+                sound = box;
+        CHECK(sound && sound->isEnabled());
+        QAction *play = nullptr;
+        for (auto action : window.findChildren<QAction *>())
+            if (action->text() == "Play")
+                play = action;
+        CHECK(play);
+        CHECK(doc->save(dir.filePath("arrangement.mt")));
+        CHECK(Score::parse(doc->score.json()).tracks.last().renderPath == doc->track().renderPath);
+        if (!existing.isEmpty())
+            sound->click();
+        CHECK(sound->text() == "Sound: AI Audio");
+        play->trigger();
+        QTest::qWait(450);
+        qInfo() << warnings;
+        CHECK(play->text() == "Pause");
+        sound->click();
+        CHECK(sound->text() == "Sound: MIDI");
+        QTest::qWait(150);
+        CHECK(play->text() == "Pause");
+        sound->click();
+        CHECK(QTest::qWaitFor([&] { return play->text() == "Play"; }, 5000));
+        doc->undo();
+        CHECK(doc->score.tracks.size() == 1);
+        return 0;
+    }
     auto staff = window.findChild<QWidget *>("staff");
     auto roll = window.findChild<QWidget *>("roll");
     CHECK(doc && staff && roll && roll->isVisible());

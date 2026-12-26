@@ -56,6 +56,8 @@ struct Track
     QString retune(const Track &before, bool keep);
     QVector<Note> notes;
     QVector<Control> controls;
+    bool arrangement = false;
+    QString renderPath;
     int fret(int pitch, int string) const
     {
         return pitch - openPitch(string);

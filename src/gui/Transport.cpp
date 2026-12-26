@@ -1,4 +1,5 @@
 #include "Transport.h"
+#include "Arrangement.h"
 #include <windows.h>
 #include <mmsystem.h>
 namespace mt
@@ -9,6 +10,18 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
     if (midiOutOpen(&output, MIDI_MAPPER, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR)
         device = output;
     player.setAudioOutput(&audio);
+    connect(&player, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
+        if (!original || renderDuration <= 0)
+            return;
+        if (status == QMediaPlayer::LoadedMedia)
+            player.setPosition(qRound64(player.duration() * renderOffset / renderDuration));
+        if (status == QMediaPlayer::EndOfMedia && playing())
+        {
+            stop();
+            if (loop)
+                QTimer::singleShot(0, this, [this] { if (!playing() && loop && original) toggle(); });
+        }
+    });
     beatClick.setSource(QUrl("qrc:/click.wav"));
     accentClick.setSource(QUrl("qrc:/click-accent.wav"));
     beatClick.setVolume(0.45);
@@ -88,6 +101,27 @@ void Transport::rewind()
     stop();
     d.locate(0, v.showTab(d.track()) ? d.string : d.pitch, v.showTab(d.track()));
 }
+QString Transport::audioFile() const
+{
+    return d.track().arrangement ? d.track().renderPath : d.score.audio;
+}
+
+void Transport::switchAudio(bool enabled)
+{
+    bool resume = playing();
+    int tick = v.playhead;
+    stop();
+    original = enabled;
+    if (d.track().arrangement && tick >= 0)
+    {
+        paused = v.playhead = tick;
+        if (resume)
+            toggle();
+        else
+            emit position();
+    }
+}
+
 void Transport::toggle()
 {
     if (playing())
@@ -102,7 +136,7 @@ void Transport::toggle()
         emit position();
         return;
     }
-    if (original && !QFileInfo::exists(d.score.audio))
+    if (original && !QFileInfo::exists(audioFile()))
     {
         d.report("Attach a WAV or MP3 first.");
         return;
@@ -121,7 +155,7 @@ void Transport::toggle()
                 origin = qMin(origin, n.start());
     v.midiPlayback = !original;
     v.sounding.clear();
-    spans = timeline(d.score, origin);
+    spans = d.track().arrangement ? arrangementTimeline(d.score, d.track(), origin) : timeline(d.score, origin);
     if (spans.isEmpty())
         return;
     cursor = section = 0;
@@ -136,7 +170,17 @@ void Transport::toggle()
             if (tick >= span.first)
                 clicks.append({span.ms + (tick - span.first) * 60000. / (quarter * span.bpm), tick == start});
     }
-    if (original)
+    renderDuration = 0;
+    if (original && d.track().arrangement)
+    {
+        renderDuration = arrangementTimeline(d.score, d.track()).last().until;
+        renderOffset = renderDuration - spans.last().until;
+        player.setSource(QUrl::fromLocalFile(audioFile()));
+        if (player.duration() > 0)
+            player.setPosition(qRound64(player.duration() * renderOffset / renderDuration));
+        player.play();
+    }
+    else if (original)
     {
         player.setSource(QUrl::fromLocalFile(d.score.audio));
         double offset = 0;
@@ -153,6 +197,11 @@ void Transport::toggle()
         schedule();
     elapsed.start();
     timer.start();
+    if (original && renderDuration > 0)
+    {
+        v.playhead = spans.first().first;
+        emit position();
+    }
     advance();
 }
 
@@ -160,9 +209,10 @@ void Transport::schedule()
 {
     events.clear();
     int melodic = 0;
+    const auto &active = d.score.tracks.at(d.part);
     for (const auto &track : std::as_const(d.score.tracks))
     {
-        if (track.mute)
+        if (track.mute || track.arrangement != active.arrangement || (track.arrangement && &track != &active))
             continue;
         int channel = track.drums ? 9 : melodic++ % 15;
         if (!track.drums && channel >= 9)
@@ -360,6 +410,12 @@ void Transport::dispatch(double ms)
 void Transport::advance()
 {
     auto ms = elapsed.elapsed();
+    if (original && renderDuration > 0)
+    {
+        if (player.duration() <= 0)
+            return;
+        ms = qMax<qint64>(0, qRound64(player.position() * renderDuration / player.duration() - renderOffset));
+    }
     while (clickCursor < clicks.size() && clicks[clickCursor].first <= ms)
     {
         const auto click = clicks[clickCursor++];
