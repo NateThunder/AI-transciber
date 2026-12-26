@@ -9,6 +9,13 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
     HMIDIOUT output{};
     if (midiOutOpen(&output, MIDI_MAPPER, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR)
         device = output;
+    connect(&jazz, &JazzSampler::changed, this, [this] {
+        if (waitingForBank && !jazz.isLoading())
+        {
+            waitingForBank = false;
+            toggle();
+        }
+    });
     player.setAudioOutput(&audio);
     connect(&player, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
         if (!original || renderDuration <= 0)
@@ -45,6 +52,28 @@ void Transport::audition(int pitch, int program, int velocity, bool drums)
 {
     if (playing())
         stop();
+    if (preview.isActive())
+        silence();
+    if (!drums && program == 26 && jazz.ready())
+    {
+        int string = -1;
+        bool harmonic = false;
+        for (const auto &note : std::as_const(d.track().notes))
+            if (d.selection.contains(note.id) && note.pitch == pitch)
+            {
+                string = note.string;
+                harmonic = note.technique.contains("harmonic", Qt::CaseInsensitive);
+                pitch = d.track().playbackPitch(note);
+                break;
+            }
+        int sample = jazz.select(pitch, string, harmonic);
+        if (sample >= 0 && jazz.start())
+        {
+            jazz.message(0x90 | (pitch << 8) | (qBound(1, velocity, 127) << 16), 1, sample);
+            preview.start(500);
+            return;
+        }
+    }
     if (!device)
     {
         HMIDIOUT output{};
@@ -55,8 +84,6 @@ void Transport::audition(int pitch, int program, int velocity, bool drums)
         }
         device = output;
     }
-    if (preview.isActive())
-        silence();
     auto output = static_cast<HMIDIOUT>(device);
     const int channel = drums ? 9 : 0;
     if ((!drums && midiOutShortMsg(output, 0xc0 | (program << 8)) != MMSYSERR_NOERROR) ||
@@ -80,11 +107,14 @@ void Transport::send(int message)
 }
 void Transport::silence()
 {
+    jazz.stop();
+    sampling = false;
     if (device)
         midiOutReset(static_cast<HMIDIOUT>(device));
 }
 void Transport::stop()
 {
+    waitingForBank = false;
     beatClick.stop();
     accentClick.stop();
     timer.stop();
@@ -124,6 +154,20 @@ void Transport::switchAudio(bool enabled)
 
 void Transport::toggle()
 {
+    if (waitingForBank)
+    {
+        stop();
+        return;
+    }
+    if (!original && !playing() && jazz.isLoading() && !d.track().arrangement &&
+        std::any_of(d.score.tracks.cbegin(), d.score.tracks.cend(), [](const Track &t) {
+            return !t.mute && JazzSampler::matches(t);
+        }))
+    {
+        waitingForBank = true;
+        emit position();
+        return;
+    }
     if (playing())
     {
         int tick = v.playhead;
@@ -139,11 +183,6 @@ void Transport::toggle()
     if (original && !QFileInfo::exists(audioFile()))
     {
         d.report("Attach a WAV or MP3 first.");
-        return;
-    }
-    if (!original && !device)
-    {
-        d.report("MIDI output unavailable.");
         return;
     }
     preview.stop();
@@ -194,7 +233,14 @@ void Transport::toggle()
         player.play();
     }
     else
+    {
         schedule();
+        if (!device && !sampling)
+        {
+            d.report("MIDI output unavailable.");
+            return;
+        }
+    }
     elapsed.start();
     timer.start();
     if (original && renderDuration > 0)
@@ -214,6 +260,9 @@ void Transport::schedule()
     {
         if (track.mute || track.arrangement != active.arrangement || (track.arrangement && &track != &active))
             continue;
+        const bool sampled = jazz.accepts(track) && jazz.start();
+        sampling |= sampled;
+        const int control = sampled ? -2 : -1;
         int channel = track.drums ? 9 : melodic++ % 15;
         if (!track.drums && channel >= 9)
             ++channel;
@@ -286,55 +335,55 @@ void Transport::schedule()
                 if (!n.velocity)
                     continue;
                 int start = n.start(), end = start + n.duration();
-                if (n.technique == "Staccato")
+                if (n.hasEffect("Staccato"))
                     end = start + qMax(1, n.duration() / 2);
                 if (end <= span.first && i == 0)
                     continue;
                 int velocity = n.velocity;
-                if (n.technique == "Accent")
+                if (n.hasEffect("Accent"))
                     velocity += 16;
-                if (n.technique == "Heavy accent")
+                if (n.hasEffect("Heavy accent"))
                     velocity += 32;
-                if (n.technique == "Ghost note")
+                if (n.hasEffect("Ghost note"))
                     velocity /= 2;
-                if (n.technique == "Dead note" || n.technique == "Palm mute")
+                if (n.hasEffect("Dead note") || n.hasEffect("Palm mute"))
                     end = qMin(end, start + 60);
-                int pitch = n.pitch;
-                if (n.technique.contains("harmonic", Qt::CaseInsensitive))
-                    pitch = qMin(127, pitch + 12);
-                if (n.technique == "Slap" || n.technique == "Pop")
+                int pitch = track.playbackPitch(n);
+                if (n.hasEffect("Slap") || n.hasEffect("Pop"))
                     velocity += 18;
-                if (n.technique == "Tapping")
+                if (n.hasEffect("Tapping"))
                     velocity += 8;
                 auto next = following.value(int(it - notes.cbegin()), -1);
-                if (next >= 0 && n.technique == "Let ring")
+                if (next >= 0 && n.hasEffect("Let ring"))
                     end = qMax(end, notes[next].start());
                 if (next >= 0 && notes[next].start() <= end + 30 &&
-                    (n.technique == "Hammer-on" || n.technique == "Pull-off"))
+                    (n.hasEffect("Hammer-on") || n.hasEffect("Pull-off")))
                     end = qMax(start + 1, notes[next].start() + 8);
                 auto playNote = [&](int from, int to, int value) {
-                    events.append({time(from), 0x90 | channel | (value << 8) | (qBound(1, velocity, 127) << 16), n.id});
-                    events.append({time(to), 0x80 | channel | (value << 8), n.id});
+                    const bool harmonic = n.technique.contains("harmonic", Qt::CaseInsensitive);
+                    const int sample = sampled ? jazz.select(value, n.string, harmonic) : -1;
+                    events.append({time(from), 0x90 | channel | (value << 8) | (qBound(1, velocity, 127) << 16), n.id, sample});
+                    events.append({time(to), 0x80 | channel | (value << 8), n.id, sample});
                 };
-                if (n.technique == "Grace note" && end - start > 1)
+                if (n.hasEffect("Grace note") && end - start > 1)
                 {
                     int graceEnd = start + qBound(1, (end - start) / 4, 60);
                     playNote(start, graceEnd, qMax(0, pitch - 1));
                     start = graceEnd;
                 }
-                if (n.technique == "Fade in")
+                if (n.hasEffect("Fade in"))
                 {
                     for (int j = 0; j <= 8; ++j)
                     {
                         int volume = 15 + 14 * j;
-                        events.append({time(start + (end - start) * j / 8), 0xb0 | channel | (11 << 8) | (volume << 16)});
+                        events.append({time(start + (end - start) * j / 8), 0xb0 | channel | (11 << 8) | (volume << 16), 0, control});
                     }
                 }
-                if (n.technique == "Trill" || n.technique == "Tremolo picking")
+                if (n.hasEffect("Trill") || n.hasEffect("Tremolo picking"))
                 {
                     for (int t = start; t < end; t += 60)
                     {
-                        int interval = n.technique == "Trill" && (t - start) / 60 % 2 ? 2 : 0;
+                        int interval = n.hasEffect("Trill") && (t - start) / 60 % 2 ? 2 : 0;
                         playNote(t, qMin(end, t + 60), qMin(127, pitch + interval));
                     }
                 }
@@ -354,21 +403,23 @@ void Transport::schedule()
                     }
                     events.append({time(end), 0, -priorId});
                 }
-                if (n.technique == "Bend" || n.technique == "Slide" || n.technique == "Vibrato" ||
-                    n.technique == "Tremolo bar")
+                if (n.hasEffect("Bend") || n.hasEffect("Slide") || n.hasEffect("Vibrato") ||
+                    n.hasEffect("Tremolo bar"))
                 {
                     for (int j = 1; j < 16; ++j)
                     {
                         int wheel =
-                            n.technique == "Vibrato" ? 8192 + qRound(1000 * std::sin(j * 1.6)) : 8192 + 500 * j;
-                        if (n.technique == "Tremolo bar")
+                            8192 + (n.hasEffect("Bend") ? 500 * j : 0);
+                        if (n.hasEffect("Tremolo bar"))
                             wheel = 8192 - 960 * qMin(j, 16 - j);
-                        if (n.technique == "Slide" && next >= 0)
-                            wheel = 8192 + qBound(-2, notes[next].pitch - pitch, 2) * 256 * j;
+                        if (n.hasEffect("Slide") && next >= 0)
+                            wheel = 8192 + qBound(-2, track.playbackPitch(notes[next]) - pitch, 2) * 256 * j;
+                        if (n.hasEffect("Vibrato"))
+                            wheel = qBound(0, wheel + qRound(1000 * std::sin(j * 1.6)), 16383);
                         events.append({time(start + (end - start) * j / 16),
-                                       0xe0 | channel | ((wheel & 127) << 8) | ((wheel >> 7) << 16)});
+                                       0xe0 | channel | ((wheel & 127) << 8) | ((wheel >> 7) << 16), 0, control});
                     }
-                    events.append({time(end), 0xe0 | channel | (64 << 16)});
+                    events.append({time(end), 0xe0 | channel | (64 << 16), 0, control});
                 }
             }
             for (auto c : track.controls)
@@ -377,7 +428,7 @@ void Transport::schedule()
                     int value = c.value + 8192;
                     int msg = c.number < 0 ? 0xe0 | ((value & 127) << 8) | ((value >> 7) << 16)
                                            : 0xb0 | (c.number << 8) | (c.value << 16);
-                    events.append({time(c.tick), msg | channel});
+                    events.append({time(c.tick), msg | channel, 0, control});
                 }
         }
     }
@@ -396,7 +447,10 @@ void Transport::dispatch(double ms)
                 v.sounding.insert(event.noteId);
             continue;
         }
-        send(event.message);
+        if (event.sample == -1)
+            send(event.message);
+        else
+            jazz.message(event.message, event.noteId, event.sample);
         if (event.noteId)
         {
             if ((event.message & 0xf0) == 0x90)

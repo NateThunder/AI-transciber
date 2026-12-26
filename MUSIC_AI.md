@@ -1,5 +1,7 @@
 ﻿# Music AI
 
+[Open the ASCII architecture and control map](docs/architecture-map.md) for the current model paths, UI controls, processing routes and source files.
+
 [Open the shared Music AI folder](../Music%20AI/). It sits beside the Qt repository at `E:\Music transcriber\Music AI`.
 
 ```text
@@ -25,4 +27,4 @@ The model weights live in [E:\AI models](../../AI%20models/). The application al
 
 The original V1 model paths also link to the central storage, allowing the existing app to keep using them. Python runtimes, FFmpeg and the TabSampler source remain in V1 and are accessed through the shared Music AI folder.
 
-The [workers folder](../Music%20AI/workers/) is reserved for future integration. The Qt starter currently opens the application window only.
+The [workers folder](../Music%20AI/workers/) is reserved for future integration. The desktop editor now launches the transcription backend and native workers directly.

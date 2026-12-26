@@ -1,5 +1,7 @@
 # MT Application architecture
 
+[Open the ASCII architecture and control map](docs/architecture-map.md) for the current model paths, UI controls, processing routes and source files.
+
 ## Generated score playback
 
 The C++/Qt editor uses one [score](src/Score.h) for standard notation, TAB, the piano roll and playback. A guitar fret is the sounding MIDI pitch minus the open string pitch and capo. Notes keep stable IDs, written position and length at 480 ticks per quarter, plus onset and length offsets for performance. The [document](src/Document.cpp) validates changes, maintains undo history and writes versioned JSON atomically with QSaveFile.

@@ -1,5 +1,12 @@
 # Agent instructions
 
+## Issue and resolution history
+
+- When investigating or fixing an issue, read the relevant history in `docs/` first. Update [the guitar fingering log](docs/fingering-issues.md) for TAB fingering issues. For other areas, use the matching issue log or create `docs/<area>-issues.md`.
+- Record the date, symptoms, expected behaviour, reproduction steps and relevant settings or examples. Distinguish confirmed causes from hypotheses.
+- Update the same entry as work progresses. Explain what changed, why it worked, which files were involved and how the fix was verified. Include regression test results, unsuccessful approaches worth remembering and any remaining limitations.
+- Keep unresolved issues open. If only a simplified example passed, state what still needs checking against the original report. Mark an issue resolved only after verifying the reported behaviour. Preserve earlier findings if it recurs.
+
 ## Browser demo
 
 - Maintain one C++20 and Qt Widgets codebase with Windows and Qt WebAssembly targets. Share the score model, editing commands, score and TAB canvas and piano roll. Show the resizable piano roll below the score in the demo.
@@ -12,7 +19,8 @@
 
 - After every change affecting MT Application, build the latest Release version and run the relevant regression tests.
 - Deploy the tested executable and its required runtime files, resources and scripts to the build used by the existing `MT Application` desktop shortcut.
-- If the application is running and its executable is locked, deploy to a separate Release directory and update the existing desktop shortcut to point to it. Preserve the running session and any unsaved work.
+- Alternate desktop Release builds between `build-merge` and `build-phrase`. Reuse the inactive directory and switch the existing shortcut only after testing succeeds. Never create a build folder per feature or overwrite a running build. If both are in use, ask the user to free one. Preserve running sessions and unsaved work.
+- Keep `build-web`, `build-installer`, `build-vk` and `build-vulkan-mt` separate for their dedicated tasks. Keep saved projects and reusable test fixtures outside build folders.
 - Verify that the shortcut target, working directory and executable match the latest tested build before reporting the task complete.
 - Tell the user that the desktop application is updated. If an older instance is still running, tell them to reopen MT Application using the desktop shortcut.
 - If building, testing or deployment fails, report the specific failure and which version the shortcut currently opens.

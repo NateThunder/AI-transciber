@@ -95,6 +95,10 @@ $yue = "$ai\yue2.cpp"
 New-Item -ItemType Directory -Force $yue | Out-Null
 Copy-Item "$InstallDir\yue\*" $yue -Recurse -Force
 $models = 'https://huggingface.co/Serveurperso/YuE2-GGUF/resolve/main'
+if (Test-Path "$InstallDir\mt-transcribe.exe") {
+    Get-VerifiedFile "$models/MERT-v2-FullSong-Q8_0.gguf" "$yue\MERT-v2-FullSong-Q8_0.gguf" '35a6032ec7e8123c02becdefc7bfe10a3adb33faa8a1951dc0af864b4494b8ef'
+    Get-VerifiedFile "$models/SheetSage2-Q8_0.gguf" "$yue\SheetSage2-Q8_0.gguf" '95d8fa8761753b4833782a52b68d5c0afa3bd3cfbc03d3dcbbf8ded0c13f611e'
+}
 Get-VerifiedFile "$models/YuE2-3B-Q5_K_M.gguf" "$yue\YuE2-3B-Q5_K_M.gguf" 'CD3EFD250B734A229172800F08F33A893AD1F66B521666E176CDAE4A0729B281'
 Get-VerifiedFile "$models/YuE2-Vae-F32.gguf" "$yue\YuE2-Vae-F32.gguf" '93E49DFB1970E89AD64CACB17CF13B5D05F6BB30EF7ED3ADAE3050BCB728638A'
 $env:MT_YUE2_DIR = $yue

@@ -1,0 +1,16 @@
+# Pinned Open Fret T5 checkpoint. Reuse the local cache for offline builds.
+set(revision b8edf84f4b76a8bc03bc1d78255c77364fba72eb)
+function(open_fret_file name digest)
+    set(path "${CMAKE_SOURCE_DIR}/models/open-fret/${name}")
+    if(NOT EXISTS "${path}")
+        file(DOWNLOAD "https://huggingface.co/mylonasc/open-fret-tab/resolve/${revision}/${name}"
+            "${path}" EXPECTED_HASH SHA256=${digest} TLS_VERIFY ON)
+    endif()
+    file(SHA256 "${path}" actual)
+    if(NOT actual STREQUAL digest)
+        message(FATAL_ERROR "Invalid Open Fret file: ${path}")
+    endif()
+endfunction()
+open_fret_file(model.safetensors 6fbe0fef2a215e71621796d7c0f7a3617c4395432e8efb6483028269569d7e11)
+open_fret_file(tokenizer.json 519b5ef56e2828f3a1c6f51c41080483bda344ba0b3df39fbd294f9b09808097)
+open_fret_file(README.md 32b315ef1ab1c012c19929ef3ce337439ae3e6027af61ce053ea02326e52f2a8)

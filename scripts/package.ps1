@@ -17,6 +17,10 @@ foreach ($dir in @($editor,"$overlay\LocalScore","$overlay\$tab\offline",'out\ex
 foreach ($file in 'MT Application.exe','exchange.py','TuxGuitar-LICENSE.txt') {
     Copy-Item "build-installer\Release\$file" $editor
 }
+if (Test-Path 'build-installer\Release\mt-fret.exe') {
+    Copy-Item 'build-installer\Release\mt-fret.exe' $editor
+    Copy-Item 'build-installer\Release\open-fret' $editor -Recurse
+}
 & windeployqt --release --compiler-runtime "$editor\MT Application.exe"
 if ($LASTEXITCODE) { throw 'Qt deployment failed' }
 Copy-Item src\gui\Leland-LICENSE.txt $editor
@@ -40,6 +44,9 @@ foreach ($build in 'build','build-vulkan') {
     Copy-Item "$($crt.FullName)\*.dll" $dest
 }
 Copy-Item "$Yue\LICENSE" out\extras\yue
+if (Test-Path 'build-installer\Release\mt-transcribe.exe') {
+    Copy-Item 'build-installer\Release\mt-transcribe.exe' out\extras
+}
 foreach ($pair in @{editor='MT-Portable';extras='extras'}.GetEnumerator()) {
     tar.exe -a -cf "out\$($pair.Value).zip" -C "out\$($pair.Key)" .
     if ($LASTEXITCODE) { throw 'Packaging failed' }

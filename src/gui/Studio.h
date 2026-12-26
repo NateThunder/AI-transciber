@@ -14,9 +14,11 @@ class Studio : public QDockWidget
     bool confirmClose();
     void refreshTunings();
     void chooseAudio();
+    QSpinBox *spanControl() const { return span; }
+    QComboBox *fretMode = new QComboBox;
     QWidget *transcriptionPage;
   signals:
-    void openScore(QString path);
+    void openScore(QString path, int span);
 
   protected:
     bool eventFilter(QObject *object, QEvent *event) override;
@@ -31,6 +33,9 @@ class Studio : public QDockWidget
     QTemporaryDir chatDir;
     QByteArray output;
     QStringList arguments, history;
+    bool preferTab = false;
+    int resultSpan = -1;
+    QSpinBox *span = new QSpinBox;
     bool downloading = false, cancelling = false;
     QWidget *form = new QWidget;
     QLineEdit *source = new QLineEdit, *destination = new QLineEdit;

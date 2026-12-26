@@ -81,7 +81,7 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
         if (i && measures && i % measures == 0)
         {
             xml.writeEmptyElement("print");
-            xml.writeAttribute("new-system", "yes");
+            xml.writeAttribute("new-page", "yes");
         }
         if (!i || bar.unit != score.bars[i - 1].unit || bar.beats != score.bars[i - 1].beats)
         {
@@ -202,7 +202,7 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
                 }
                 number("voice", n.voice);
                 writeDuration(n.length, n.tuplet);
-                if (n.technique == "Dead note")
+                if (n.hasEffect("Dead note"))
                     xml.writeTextElement("notehead","x");
                 if (n.technique.contains("harmonic", Qt::CaseInsensitive))
                     xml.writeTextElement("notehead","diamond");
@@ -379,12 +379,14 @@ void MuseEngraving::run()
     };
     // A 100 dpi position export uses the same coordinate system as the SVG viewBox.
     double width = targetWidth / (1200. * 48 / 330.709);
-    // Reserve ledger and tie clearance down to MIDI 0 on the intermediate
-    // SVG page before midpoint cropping. MT packs the visible rows separately.
+    // Keep even automatic wraps on separate SVG pages. A midpoint between
+    // staves can cut through ledger notes and paint them again in the next row.
     QString style = QString(R"(<museScore version="4.00"><Style>
         <pageWidth>%1</pageWidth><pagePrintableWidth>%2</pagePrintableWidth>
         <pageOddLeftMargin>0.25</pageOddLeftMargin><pageEvenLeftMargin>0.25</pageEvenLeftMargin>
-        <minSystemDistance>44</minSystemDistance><showMeasureNumber>0</showMeasureNumber>
+        <pageHeight>11</pageHeight>
+        <minSystemDistance>200</minSystemDistance><maxSystemDistance>200</maxSystemDistance>
+        <showPageNumber>0</showPageNumber><showMeasureNumber>0</showMeasureNumber>
         </Style></museScore>)").arg(width + .5).arg(width);
     if (!folder.isValid() || !write("score.musicxml", input) || !write("style.mss",style.toUtf8()) ||
         !write("job.json",R"([{"in":"score.musicxml","out":["page.svg","score.spos","score.mpos"]}])"))

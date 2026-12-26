@@ -1,4 +1,5 @@
 #include "Document.h"
+#include "MergeTracks.h"
 #include "ScoreEdit.h"
 using namespace mt;
 #define CHECK(expr)                                                                                               \
@@ -10,8 +11,134 @@ using namespace mt;
             return 1;                                                                                             \
         }                                                                                                         \
     } while (false)
-int main()
+int main(int argc, char **argv)
 {
+    // Optionally check a converted local score without committing the user's music.
+    if (argc == 2)
+    {
+        QFile input(QString::fromLocal8Bit(argv[1]));
+        CHECK(input.open(QIODevice::ReadOnly));
+        const auto score = Score::parse(input.readAll());
+        CHECK(Score::parse(score.json()) == score);
+        QMap<QString, int> combinations;
+        for (const auto &track : score.tracks)
+            for (const auto &note : track.notes)
+                ++combinations[note.technique];
+        qInfo() << combinations;
+    }
+    {
+        Track track;
+        Note n;
+        n.string = 0;
+        n.pitch = 76;
+        n.setEffect("Artificial harmonic", true);
+        n.setEffect("Vibrato", true);
+        CHECK(track.playbackPitch(n) == 88 && n.hasEffect("Vibrato"));
+        n.setEffect("Natural harmonic", true);
+        CHECK(track.playbackPitch(n) == 76 && !n.hasEffect("Artificial harmonic"));
+        n.setEffect("Vibrato", false);
+        CHECK(n.technique == "Natural harmonic");
+        n.setEffect("Clear", false);
+        CHECK(n.technique.isEmpty());
+    }
+    {
+        auto pair = [](int upper, int lower, int span, int later = 0) {
+            Track t;
+            t.tuning = {64, 40};
+            t.notes = {{1, 0, quarter, lower}, {2, later, quarter, upper}};
+            t.arrangeTab(span);
+            return t.notes;
+        };
+        CHECK(pair(71, 42, 5).size() == 2);
+        CHECK(pair(72, 42, 5).size() == 1);
+        CHECK(pair(72, 42, 6).size() == 2);
+        CHECK(pair(72, 42, 5, 120).size() == 1);
+        CHECK(pair(78, 40, 5).last().pitch == 78);
+        auto shifted = pair(78, 42, 5);
+        CHECK(shifted.size() == 2 && shifted.last().pitch == 66);
+        Track t;
+        for (int pitch : {66, 64, 68, 66, 63, 42})
+            t.notes.append(Note{int(t.notes.size()) + 1, 0, quarter, pitch});
+        t.arrangeTab(5);
+        int bottom = 36, top = 0;
+        QSet<int> tones, strings;
+        for (const auto &n : t.notes)
+        {
+            CHECK(t.fits(n.pitch, n.string) && !strings.contains(n.string));
+            strings.insert(n.string);
+            tones.insert(n.pitch % 12);
+            if (int f = t.fret(n.pitch, n.string))
+            {
+                bottom = qMin(bottom, f);
+                top = qMax(top, f);
+            }
+        }
+        CHECK(top - bottom <= 5 && tones.size() == 4);
+    }
+    {
+        Track t;
+        t.notes = {{1, 0, quarter, 68}};
+        t.arrangeTab(5);
+        CHECK(t.notes.first().string == 0);
+        FretCosts cost;
+        cost[1] = {40, 0, 40, 40, 40, 40};
+        t.arrangeTab(5, cost);
+        CHECK(t.notes.first().string == 1 && t.notes.first().pitch == 68);
+    }
+    {
+        // The first note must move to the B string to leave high E available.
+        Track held;
+        held.notes = {{1, 0, 480, 68}, {2, 120, 120, 74}};
+        held.arrangeTab(5);
+        CHECK(held.notes.size() == 2 && held.notes[0].pitch == 68 && held.notes[1].pitch == 74);
+        CHECK(held.notes[0].string == 1 && held.notes[1].string == 0);
+        Track open;
+        for (int pitch : {45, 52, 56, 61, 64})
+            open.notes.append(Note{int(open.notes.size()) + 1, 0, quarter, pitch});
+        open.arrangeTab(5);
+        CHECK(open.notes.size() == 5);
+        for (int i = 0; i < 5; ++i)
+            CHECK(open.notes[i].string == 4 - i);
+        Track moving;
+        moving.notes = {{1, 0, 120, 68}, {2, 120, 120, 79}, {3, 240, 120, 80}};
+        moving.arrangeTab(5);
+        CHECK(moving.notes.size() == 3 && moving.notes[0].string == 2);
+        CHECK(moving.notes[1].string == 0 && moving.notes[2].string == 0);
+        auto repeat = moving;
+        repeat.arrangeTab(5);
+        CHECK(repeat == moving);
+    }
+    {
+        Score score;
+        score.tracks.resize(3);
+        score.nextId = 10;
+        score.tracks[0].notes = {{1, 0, 240, 64}, {2, 240, 120, 64}};
+        score.tracks[1].notes = {{3, 0, 240, 64}, {4, 0, 240, 59}};
+        score.tracks[2].notes = {{5, 0, 240, 64}};
+        score.tracks[1].notes[0].offset = 10;
+        score.tracks[2].notes[0].offset = 20;
+        score.tracks[2].notes[0].velocity = 120;
+        const auto original = score;
+        auto result = mergeParts(score, {0, 1, 2}, -1);
+        CHECK(score == original && result.inputCount == 5 && result.guitar.notes.size() == 3);
+        auto n = result.guitar.notes.first();
+        CHECK(n.start() == 11 && n.duration() == 239 && n.velocity == 105);
+        CHECK(result.sources[n.id].size() == 3 && n.id == 10 && result.nextId == 13);
+        CHECK(result.guitar.notes[1].pitch == 59 && result.guitar.notes[2].tick == 240);
+        CHECK(mergeParts(score, {0, 1}, -1).inputCount == 4);
+        score.tracks[0].notes = {{1, 0, 10, 64}, {2, 15, 100, 64}};
+        score.tracks[1].notes = {{3, 12, 2, 64}};
+        CHECK(mergeParts(score, {0, 1}, -1).guitar.notes.size() == 3);
+        score.tracks[0].notes = {{1, 0, 120, 64}, {2, 10, 100, 64}};
+        score.tracks[1].notes = {{3, 12, 120, 64}};
+        CHECK(mergeParts(score, {0, 1}, -1).guitar.notes.size() == 2);
+        score.tracks[0].notes = {{1, 0, 120, 64}, {2, 1920, 120, 64}};
+        score.tracks[1].notes = {{3, 25, 120, 64}, {4, 1945, 120, 64}};
+        score.bpm = 40;
+        score.rebuild();
+        score.bars[1].tempo = 120;
+        CHECK(mergeParts(score, {0, 1}, -1).guitar.notes.size() == 3);
+    }
     CHECK(chordSymbol("G major 7") == "Gmaj7");
     CHECK(chordSymbol("Bbminor-seventh/F") == "Bbm7/F");
     CHECK(chordSymbol("D:dominant") == "D7");

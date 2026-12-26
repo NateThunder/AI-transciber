@@ -227,12 +227,25 @@ def read_gp(path):
                             pitch = prev["pitch"]
                             prev["tie"] = True
                         effects = note.effect
-                        names = [(effects.hammer, "Hammer-on"), (effects.vibrato, "Vibrato"),
+                        beat_fx = beat.effect
+                        harmonic = {1: "Natural harmonic", 2: "Artificial harmonic",
+                                    3: "Tapped harmonic", 4: "Pinch harmonic",
+                                    5: "Semi harmonic"}.get(getattr(effects.harmonic, "type", None))
+                        slap = {"tapping": "Tapping", "slapping": "Slap",
+                                "popping": "Pop"}.get(beat_fx.slapEffect.name)
+                        names = [(harmonic, harmonic), (effects.hammer, "Hammer-on"),
+                                 (effects.vibrato or beat_fx.vibrato, "Vibrato"),
                                  (effects.slides, "Slide"), (effects.bend, "Bend"),
-                                 (effects.palmMute, "Palm mute"), (effects.letRing, "Let ring")]
-                        technique = next((name for present, name in names if present), "")
+                                 (effects.palmMute, "Palm mute"), (effects.letRing, "Let ring"),
+                                 (effects.ghostNote, "Ghost note"), (note.type.name == "dead", "Dead note"),
+                                 (effects.staccato, "Staccato"), (effects.accentuatedNote, "Accent"),
+                                 (effects.heavyAccentuatedNote, "Heavy accent"), (effects.trill, "Trill"),
+                                 (effects.grace, "Grace note"), (effects.tremoloPicking, "Tremolo picking"),
+                                 (beat_fx.fadeIn, "Fade in"), (beat_fx.tremoloBar, "Tremolo bar"), (slap, slap)]
+                        technique = "|".join(name for present, name in names if present)
                         add_note(t, pitch, start, start+beat.duration.time//2, note.velocity,
-                                 string=s if guitar else -1, voice=voice, technique=technique)
+                                 string=s if guitar else -1, locked=guitar and bool(harmonic),
+                                 voice=voice, technique=technique)
                         prior[voice, s] = t["notes"][-1]
     return data
 
@@ -292,10 +305,29 @@ def write_gp(data, path):
                                 prev["tick"]+prev["length"] == a and prev["pitch"] == n["pitch"] for prev in track["notes"])
                             note = g.Note(beat, value=fret, velocity=n["velocity"], string=s+1,
                                           type=g.NoteType.tie if tied else g.NoteType.normal)
-                            note.effect.hammer = n["technique"] in ("Hammer-on", "Pull-off")
-                            note.effect.vibrato = n["technique"] == "Vibrato"
-                            note.effect.palmMute = n["technique"] == "Palm mute"
-                            note.effect.letRing = n["technique"] == "Let ring"
+                            fx = set(n.get("technique", "").split("|"))
+                            note.effect.hammer = bool(fx & {"Hammer-on", "Pull-off"})
+                            note.effect.vibrato = "Vibrato" in fx
+                            note.effect.palmMute = "Palm mute" in fx
+                            note.effect.letRing = "Let ring" in fx
+                            note.effect.ghostNote = "Ghost note" in fx
+                            note.effect.staccato = "Staccato" in fx
+                            note.effect.accentuatedNote = "Accent" in fx
+                            note.effect.heavyAccentuatedNote = "Heavy accent" in fx
+                            if "Dead note" in fx and not tied:
+                                note.type = g.NoteType.dead
+                            if "Slide" in fx:
+                                note.effect.slides = [g.SlideType.shiftSlideTo]
+                            if "Artificial harmonic" in fx:
+                                note.effect.harmonic = g.ArtificialHarmonic(g.PitchClass(n["pitch"] % 12), g.Octave.ottava)
+                            elif fx & {"Natural harmonic", "Harmonic"}:
+                                note.effect.harmonic = g.NaturalHarmonic()
+                            elif "Tapped harmonic" in fx:
+                                note.effect.harmonic = g.TappedHarmonic(fret + 12)
+                            elif "Pinch harmonic" in fx:
+                                note.effect.harmonic = g.PinchHarmonic()
+                            elif "Semi harmonic" in fx:
+                                note.effect.harmonic = g.SemiHarmonic()
                             beat.notes.append(note)
                         a += ticks
     guitarpro.write(song, str(path))
@@ -543,6 +575,8 @@ def read_v1(path):
     """Accept a V1 job, a saved manifest or one of the original prediction files."""
     folder = path if path.is_dir() else path.parent
     job = folder.parent if folder.name == "transcription" else folder
+    request = load_json(job/"request.json") if (job/"request.json").is_file() else {}
+    solo = None
     transcription = job/"transcription"
     if not transcription.is_dir():
         transcription = folder
@@ -552,13 +586,18 @@ def read_v1(path):
         if path.name not in ("result.json", "events.json") and folder == job:
             choices = [job/"tabsampler.json", job/"band-notes.json", melody, job/"Guitar_score.gp5",
                        job/"Guitar_Bass_Tab.gp5", transcription/"playback.json"]
+            outputs = request.get("outputs") or []
+            if "tab" in outputs and not {"band", "guitar"}.intersection(outputs):
+                choices.insert(0, job/"Guitar_Bass_Tab.gp5")
+                if request.get("tab_input") in ("solo-guitar", "solo-bass") and (job/"band-notes.json").is_file():
+                    solo = request["tab_input"]
+                    choices.insert(0, job/"band-notes.json")
         path = next((p for p in choices if p.is_file()), None)
         if path == melody:
             return read_midi(path)
         if path is None:
             raise ValueError("No V1 playback, guitar score or prediction file in this result folder.")
     report = load_json(job/"report.json") if (job/"report.json").is_file() else {}
-    request = load_json(job/"request.json") if (job/"request.json").is_file() else {}
     bpm = round(float(report.get("tempo") or request.get("tempo") or 120))
     data = project(job.name, bpm)
     if path.suffix.lower() == ".gp5":
@@ -572,7 +611,42 @@ def read_v1(path):
         position = beat_clock(data, transcription/"notation", request.get("tempo"))
         if position is None:
             position = v1_clock(data, timing.get("measures", []))
-        if isinstance(payload, list):
+        if solo and isinstance(payload, list):
+            bass = solo == "solo-bass"
+            track = part("Bass" if bass else "Guitar", 33 if bass else 24)
+            if bass:
+                track["bass"] = True
+                track["tuning"] = [43, 38, 33, 28]
+            if request.get("tab_tuning"):
+                import re
+                tuning = []
+                semitones = dict(C=0, D=2, E=4, F=5, G=7, A=9, B=11)
+                for token in re.split(r"[,\s]+", request["tab_tuning"].strip()):
+                    match = re.fullmatch(r"([A-Ga-g])([#b]?)(-?\d+)", token)
+                    if not match:
+                        raise ValueError(f"Invalid tuning note: {token}")
+                    letter, accidental, octave = match.groups()
+                    tuning.append(12 * (int(octave) + 1) + semitones[letter.upper()]
+                                  + {"#": 1, "b": -1, "": 0}[accidental])
+                track["tuning"] = tuning
+            track["capo"] = request.get("tab_capo", 0)
+            track["high"] = request.get("tab_frets", 24)
+            # Multiple classifiers can assign the same attack to different programs.
+            attacks = {}
+            for note in payload:
+                if note.get("drum"):
+                    continue
+                pitch = note["pitch"]
+                start, end = position(note["start"]), position(note["end"])
+                key = pitch, start
+                if key in attacks:
+                    prior = attacks[key]
+                    prior["length"] = max(prior["length"], end - start)
+                else:
+                    add_note(track, pitch, start, end, note.get("velocity", 96))
+                    attacks[key] = track["notes"][-1]
+            data["tracks"] = [track]
+        elif isinstance(payload, list):
             groups = {}
             for note in payload:
                 program, drums = note.get("program", 0), note.get("drum", False)
@@ -746,9 +820,58 @@ def write(data, target):
         path.replace(target)
 
 
+def write_timed_events(events, folder):
+    import pretty_midi
+    midi = pretty_midi.PrettyMIDI(resolution=960)
+    voices = [pretty_midi.Instrument(0, name=name) for name in ("Voice", "Instrument")]
+    labels = {key: [] for key in ("beats", "keys", "chords", "structures")}
+    previous = -1
+    for row in events.read_text(encoding="utf8").splitlines():
+        kind, data = row.split(" ", 1)
+        if kind == "note":
+            start, end, pitch, voice = data.split()
+            if float(end) > float(start) >= 0:
+                voices[int(voice)].notes.append(pretty_midi.Note(90, int(pitch), float(start), float(end)))
+        elif kind == "beat":
+            time, position, count, unit = data.split()
+            if float(time) <= previous or not 1 <= int(position) <= int(count) or int(unit) <= 0:
+                raise ValueError("Invalid Vulkan beat grid")
+            previous = float(time)
+            labels["beats"].append(data)
+        else:
+            labels[kind].append(data)
+    midi.instruments = [voice for voice in voices if voice.notes]
+    if not midi.instruments or len(labels["beats"]) < 2 or not labels["keys"]:
+        raise ValueError("Incomplete Vulkan transcription")
+    folder.mkdir()
+    midi.write(str(folder / "song_melody.mid"))
+    for key, rows in labels.items():
+        (folder / f"song_{key}.txt").write_text("\n".join(rows), encoding="utf8")
+
+
+def vulkan_notation(backend, args, work):
+    tool = Path(__file__).with_name("mt-transcribe.exe")
+    runtime = Path(os.environ.get("MT_YUE2_DIR", ""))
+    model = runtime / "SheetSage2-Q8_0.gguf"
+    if args.source.is_dir() or not tool.is_file() or not model.is_file():
+        return None
+    backend.event("Running MERT and SheetSage2 on Vulkan0", 5)
+    audio, events = work / "audio.wav", work / "events.txt"
+    limit = ["-t", str(args.seconds)] if args.seconds else []
+    try:
+        subprocess.run([backend.FFMPEG, "-nostdin", "-v", "error", "-i", args.source,
+                        *limit, "-ar", "24000", "-ac", "1", audio], check=True)
+        subprocess.run([tool, "--device", "Vulkan0", "--model", model,
+                        "--audio", audio, "--out", events], check=True)
+        write_timed_events(events, work / "notation")
+        return work / "notation"
+    except (OSError, subprocess.CalledProcessError, ValueError, IndexError, KeyError) as error:
+        backend.event(f"Vulkan transcription failed ({error}). Retrying on CPU.", 6)
+        return None
+
+
 def transcribe():
     import argparse
-    import uuid
     parser = argparse.ArgumentParser()
     parser.add_argument("backend", type=Path)
     parser.add_argument("--source", type=Path)
@@ -762,12 +885,21 @@ def transcribe():
     import backend
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       HF_HOME=str(backend.ROOT/".runtime/hf-cache"))
+    with tempfile.TemporaryDirectory() as work:
+        notation = vulkan_notation(backend, args, Path(work))
+        run_transcription(backend, args, extra, notation)
+
+
+def run_transcription(backend, args, extra, notation):
+    import uuid
     exports = [item for item in args.outputs if item in ("tab", "guitar")]
     if exports:
         # Only request instrument exports. The backend also leaves the raw melody in this job.
         command = [sys.executable, "-u", args.backend, "--source", args.source,
                    "--destination", args.destination, "--outputs", *exports, *extra,
                    "--tab-quality", args.tab_quality]
+        if notation:
+            command.extend(["--notation", notation])
         for key in ("tempo", "seconds"):
             if getattr(args, key):
                 command.extend(["--" + key, str(getattr(args, key))])
@@ -782,7 +914,8 @@ def transcribe():
         if worker.returncode or job is None:
             raise RuntimeError("Instrument export failed. Check the processing log.")
     else:
-        args.notation = args.audio_work_dir = None
+        args.notation = notation
+        args.audio_work_dir = None
         job = args.destination / (backend.safe_name(args.source.stem) + "_" + uuid.uuid4().hex[:12])
         job.mkdir(parents=True)
         backend.event("Preparing MIDI", 2, summary=f"Results: {job}")
