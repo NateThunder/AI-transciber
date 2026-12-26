@@ -47,6 +47,12 @@ QWidget *line(QWidget *a, QWidget *b)
 }
 } // namespace
 
+static QString bandPython(const QString &folder)
+{
+    const auto base = folder + "/.runtime/full-band/";
+    const auto embedded = base + "python.exe";
+    return QFileInfo::exists(embedded) ? embedded : base + "Scripts/python.exe";
+}
 Studio::Studio(Document &document, QMainWindow *parent) : QDockWidget("Assistant", parent), doc(document)
 {
     setObjectName("studio");
@@ -211,6 +217,16 @@ QWidget *Studio::transcriber()
     });
     t->addRow("Capo", capo);
     t->addRow("Frets", frets);
+    span->setRange(0, 36);
+    span->setValue(settings.value("tabMaxSpan", 5).toInt());
+    span->setToolTip("Highest minus lowest held fret, excluding open strings. Generated TAB may shift "
+                     "notes by an octave or omit notes to fit, even in exact mode.");
+    connect(span, &QSpinBox::valueChanged, this, [this](int value) { settings.setValue("tabMaxSpan", value); });
+    t->addRow("Max fret span", span);
+    fretMode->addItems({"Open Fret (Vulkan)", "Open Fret (CPU)", "Built-in"});
+    fretMode->setCurrentIndex(qBound(0, settings.value("fretMode", 0).toInt(), 2));
+    connect(fretMode, &QComboBox::currentIndexChanged, this, [this](int i) { settings.setValue("fretMode", i); });
+    t->addRow("Fingering", fretMode);
     choose(t, "Difficulty", "tab-difficulty", {"intermediate", "beginner", "advanced", "custom"});
     choose(t, "Position", "tab-position", {"auto", "low", "middle", "high"});
     choose(t, "Arrangement", "tab-arrangement", {"exact", "playable"});
@@ -268,7 +284,7 @@ QWidget *Studio::transcriber()
     layout->addWidget(log);
     connect(details, &QCheckBox::toggled, log, &QWidget::setVisible);
     setBusy(false);
-    connect(open, &QPushButton::clicked, this, [this] { emit openScore(results->currentData().toString()); });
+    connect(open, &QPushButton::clicked, this, [this] { emit openScore(results->currentData().toString(), resultSpan); });
     connect(folder, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(job)); });
     connect(start, &QPushButton::clicked, this, &Studio::run);
     connect(cancel, &QPushButton::clicked, this, [this] {
@@ -298,7 +314,7 @@ void Studio::locate()
     if (dir.isEmpty())
         return;
     if (!QFileInfo::exists(dir + "/LocalScore/backend.py") ||
-        !QFileInfo::exists(dir + "/.runtime/full-band/Scripts/python.exe"))
+        !QFileInfo::exists(bandPython(dir)))
     {
         status->setText("Select a SheetSage2 folder with LocalScore/backend.py and its Python runtime.");
         return;
@@ -356,7 +372,7 @@ void Studio::run()
     }
     else if (path.isEmpty() || !QFileInfo::exists(path))
         return status->setText("Select audio, a notation folder or a YouTube video.");
-    if (!QFileInfo::exists(root + "/.runtime/full-band/Scripts/python.exe") ||
+    if (!QFileInfo::exists(bandPython(root)) ||
         !QFileInfo::exists(root + "/LocalScore/backend.py"))
         return status->setText("Locate the SheetSage2 installation first.");
     if (!youtube && QFileInfo(path).isDir() && (band->isChecked() || guitar->isChecked()))
@@ -379,12 +395,15 @@ void Studio::run()
         return status->setText("Choose a writable results folder.");
     settings.setValue("sheetDestination", dest);
     arguments = {"-u", root + "/LocalScore/backend.py", "--source", path, "--destination", dest, "--outputs"};
-    if (lead->isChecked() || band->isChecked())
+    if (lead->isChecked() || band->isChecked() ||
+        QFileInfo::exists(QCoreApplication::applicationDirPath() + "/mt-transcribe.exe"))
     {
         arguments.insert(1, QCoreApplication::applicationDirPath() + "/exchange.py");
         arguments.insert(2, "transcribe");
     }
     arguments += outputs;
+    resultSpan = tab->isChecked() ? span->value() : -1;
+    preferTab = outputs.contains("tab") && !outputs.contains("band") && !outputs.contains("guitar");
     for (auto i = choices.cbegin(); i != choices.cend(); ++i)
         arguments << "--" + i.key() << i.value()->currentData().toString();
     if (tab->isChecked())
@@ -452,10 +471,13 @@ void Studio::launch(QStringList args)
         if (key.startsWith("QT_"))
             env.remove(key);
     env.insert("PYTHONUTF8", "1");
+    if (!env.contains("MT_YUE2_DIR"))
+        env.insert("MT_YUE2_DIR", QDir::cleanPath(QCoreApplication::applicationDirPath() +
+                                                  "/../../../Music AI/runtimes/yue2.cpp"));
     env.insert("PYTHONIOENCODING", "utf-8");
     worker.setProcessEnvironment(env);
     worker.setWorkingDirectory(root);
-    worker.start(root + "/.runtime/full-band/Scripts/python.exe", args);
+    worker.start(bandPython(root), args);
 }
 void Studio::readOutput(bool flush)
 {
@@ -514,12 +536,18 @@ void Studio::finish(int code)
         showResults();
     setBusy(false);
     if (!cancelling && !code && results->count() > 0)
-        emit openScore(results->currentData().toString());
+        emit openScore(results->currentData().toString(), resultSpan);
 }
 void Studio::showResults()
 {
     if (job.isEmpty())
         return status->setText("No results folder reported.");
+    // Open the job so exchange can preserve performance timing and solo instrument settings.
+    if (preferTab)
+    {
+        if (QFileInfo::exists(job + "/request.json"))
+            results->addItem("TAB performance", job + "/request.json");
+    }
     for (auto relative : {"band-notes.json", "tabsampler.json", "transcription/notation/song_melody.mid"})
     {
         QString path = job + "/" + relative;

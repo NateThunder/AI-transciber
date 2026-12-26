@@ -1,0 +1,22 @@
+{
+  "archive": "LocalScore-Windows-Offline.zip",
+  "bytes": 4513690908,
+  "sha256": "ae6169095133177a326f8d3b25a3cbf0f191b6b3d0e1f4be16e0fb7ec5413094",
+  "parts": [
+    {
+      "name": "LocalScore-Windows-Offline.zip.part001",
+      "bytes": 1887436800,
+      "sha256": "305e946d506e6960904247a9542be0f4c3384f39893967d758534b8c6436c6e7"
+    },
+    {
+      "name": "LocalScore-Windows-Offline.zip.part002",
+      "bytes": 1887436800,
+      "sha256": "0ffe6f2f35089ef6891e505d90ec608260fb5defb2fc9bf50f5796eb3ccfe010"
+    },
+    {
+      "name": "LocalScore-Windows-Offline.zip.part003",
+      "bytes": 738817308,
+      "sha256": "1fd14e489bdb166a9dda5ebc774c5f2d4c1fa60afadb5cdcd26faf6d1c111666"
+    }
+  ]
+}

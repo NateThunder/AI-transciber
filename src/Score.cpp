@@ -138,9 +138,336 @@ QString Track::retune(const Track &before, bool keep)
     return {};
 }
 
+namespace
+{
+// High E first. A constant fret offset transposes a movable grip.
+// Match exact voicings only: a chord label never authorises changing a pitch.
+bool familiarGrip(const std::array<int, 6> &frets)
+{
+    static constexpr int grips[][6] = {
+        {0, 0, 1, 1, 2, 0},  {0, 2, 1, 2, 0, -1},  {-1, 0, 1, 1, -1, 0}, // major sevenths
+        {0, 2, 2, 2, 0, -1}, {0, 0, 1, 2, 2, 0},   {0, 1, 0, 2, 3, -1},  {2, 3, 2, 0, -1, -1}, {0, 1, 2, 2, 0, -1},
+        {0, 0, 0, 2, 2, 0},  {1, 3, 2, 0, -1, -1}, {0, 2, 0, 2, 0, -1},  {0, 0, 1, 0, 2, 0},   {2, 1, 2, 0, -1, -1},
+        {0, 1, 0, 2, 0, -1}, {0, 0, 0, 0, 2, 0},   {-1, 0, 0, 0, -1, 0}, {-1, 0, 1, 0, -1, 0}, {3, 0, 0, 0, 2, 3},
+        {3, 3, 0, 0, 2, 3},  {2, 2, 2, 0, -1, -1}};
+    for (auto &grip : grips)
+    {
+        int shift = -1;
+        bool match = true;
+        for (int s = 0; s < 6; ++s)
+        {
+            if (grip[s] < 0 && frets[s] < 0)
+                continue;
+            if (shift < 0)
+                shift = frets[s] - grip[s];
+            if (grip[s] < 0 || shift < 0 || frets[s] != grip[s] + shift)
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return true;
+    }
+    return false;
+}
+
+// Search several paths through the phrase. A node retains the actual sounding
+// strings, so a cheap choice now cannot silently displace a sustained note.
+void phraseFingering(const Track &t, const QVector<Note *> &ordered, int span, const FretCosts &costs)
+{
+    if (t.strings() != 6 || ordered.isEmpty())
+        return;
+    struct Path
+    {
+        std::array<int, 6> active{-1, -1, -1, -1, -1, -1};
+        int left = 0, right = 0, last = -1, parent = -1;
+        qint64 cost = 0;
+    };
+    struct Step
+    {
+        int parent, string;
+    };
+    QVector<Step> history;
+    QVector<Path> paths(1);
+    const bool standardGrip = t.tuning == standard && !t.partialMask;
+    auto commit = [&](int end) {
+        for (int at = paths.front().parent; at >= 0; at = history[at].parent)
+            ordered[--end]->string = history[at].string;
+        history.clear();
+        paths = QVector<Path>(1);
+    };
+    int movementRate = 0;
+    for (int i = 0; i < ordered.size(); ++i)
+    {
+        const auto &note = *ordered[i];
+        const bool begin = !i || ordered[i - 1]->tick != note.tick;
+        const bool end = i + 1 == ordered.size() || ordered[i + 1]->tick != note.tick;
+        if (begin && i)
+        {
+            const auto &prev = *ordered[i - 1];
+            const int interval = note.tick - prev.tick;
+            movementRate = interval - prev.length >= quarter ? 1 : interval <= quarter / 2 ? 8 : 5;
+        }
+        QVector<Path> next;
+        for (auto path : std::as_const(paths))
+        {
+            std::array<int, 6> held{-1, -1, -1, -1, -1, -1};
+            int low = t.high, high = 0;
+            for (int s = 0; s < 6; ++s)
+            {
+                int &k = path.active[s];
+                if (k < 0)
+                    continue;
+                auto n = ordered[k];
+                if (n->tick + n->length <= note.tick)
+                {
+                    k = -1;
+                    continue;
+                }
+                held[s] = t.fret(n->pitch, s);
+                if (held[s] > 0)
+                {
+                    low = qMin(low, held[s]);
+                    high = qMax(high, held[s]);
+                }
+            }
+            for (int s = 0; s < 6; ++s)
+            {
+                if (path.active[s] >= 0 || !t.fits(note.pitch, s) || (note.locked && s != note.string))
+                    continue;
+                int f = t.fret(note.pitch, s);
+                int bottom = f ? qMin(low, f) : low, top = qMax(high, f);
+                if (top - bottom > span)
+                    continue;
+                Path p = path;
+                p.active[s] = i;
+                p.last = s;
+                p.cost += f;
+                if (auto it = costs.constFind(note.id); it != costs.cend())
+                    p.cost += (*it)[s];
+                if (begin && i && path.last >= 0)
+                {
+                    const auto &prev = *ordered[i - 1];
+                    int gap = note.tick - prev.tick - prev.length;
+                    if (gap < quarter && qAbs(prev.pitch - note.pitch) <= 5)
+                    {
+                        int crossing = qAbs(s - path.last);
+                        p.cost += 3 * qMax(0, crossing - 1);
+                        if (prev.pitch == note.pitch && crossing)
+                            p.cost += 10;
+                        if (prev.pitch != note.pitch && (prev.pitch - note.pitch) * (s - path.last) < 0)
+                            p.cost += 6;
+                    }
+                }
+                if (end && top)
+                {
+                    // A four-fret position can cover a run without moving the hand.
+                    const int left = qMax(1, top - 3), right = qMax(left, bottom);
+                    p.left = left;
+                    p.right = right;
+                    if (path.left)
+                    {
+                        const int distance = qMax(0, qMax(left - path.right, path.left - right));
+                        p.left = qBound(left, path.left, right);
+                        p.right = qBound(left, path.right, right);
+                        p.cost += movementRate * distance;
+                    }
+                    auto grip = held;
+                    grip[s] = f;
+                    int fingers = 0, count = 0;
+                    for (int a = 0; a < 6; ++a)
+                    {
+                        if (grip[a] < 0)
+                            continue;
+                        ++count;
+                        if (!grip[a])
+                            continue;
+                        // One finger can barre across equal or higher frets, never an open or lower one.
+                        bool shared = false;
+                        for (int b = a - 1; b >= 0; --b)
+                        {
+                            if (grip[b] < 0)
+                                continue;
+                            if (grip[b] < grip[a])
+                                break;
+                            if (grip[b] == grip[a])
+                            {
+                                shared = true;
+                                break;
+                            }
+                        }
+                        if (!shared)
+                            ++fingers;
+                        for (int b = 0; b < a; ++b)
+                            if (grip[b] >= 0 && t.openPitch(b) + grip[b] < t.openPitch(a) + grip[a])
+                                p.cost += 12;
+                    }
+                    p.cost += 90 * qMax(0, fingers - 4) + 8 * qMax(0, top - bottom - 3) + 2 * (top - bottom);
+                    if (count >= 3 && standardGrip && familiarGrip(grip))
+                        p.cost -= 30;
+                }
+                next.append(p);
+            }
+        }
+        if (next.isEmpty())
+        {
+            // Leave the impossible attack to the existing octave/omission repair.
+            commit(i);
+            continue;
+        }
+        std::stable_sort(next.begin(), next.end(), [](const Path &a, const Path &b) { return a.cost < b.cost; });
+        paths.clear();
+        for (auto &p : std::as_const(next))
+        {
+            if (std::any_of(paths.cbegin(), paths.cend(), [&](const Path &q) {
+                    return q.active == p.active && q.left == p.left && q.right == p.right && q.last == p.last;
+                }))
+                continue;
+            history.append(Step{p.parent, p.last});
+            paths.append(p);
+            paths.last().parent = history.size() - 1;
+            if (paths.size() == 48)
+                break;
+        }
+    }
+    commit(ordered.size());
+}
+} // namespace
+
+// Only for generated TAB or explicit regeneration with confirmation.
+void Track::arrangeTab(int span, const FretCosts &costs)
+{
+    if (!guitar || drums || std::any_of(notes.begin(), notes.end(), [](auto &n) { return n.locked; }))
+        return;
+    optimise(0, maxTick, costs);
+    QVector<Note *> ordered;
+    for (auto &n : notes)
+        ordered.append(&n);
+    std::stable_sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->tick < b->tick; });
+    phraseFingering(*this, ordered, span, costs);
+    std::array<Note *, maxStrings> held{};
+    for (int i = 0, j; i < ordered.size(); i = j)
+    {
+        int tick = ordered[i]->tick;
+        int bottom = high, top = 0, occupied = 0;
+        auto include = [&](Note *n) {
+            int f = fret(n->pitch, n->string);
+            if (f > 0)
+            {
+                bottom = qMin(bottom, f);
+                top = qMax(top, f);
+            }
+        };
+        for (int s = 0; s < strings(); ++s)
+            if (auto n = held[s]; n && n->tick + n->length > tick)
+            {
+                occupied |= 1 << s;
+                include(n);
+            }
+        int first = qMax(1, top - span), last = qMax(1, bottom);
+        int used = occupied;
+        bool fitsChord = true;
+        for (j = i; j < ordered.size() && ordered[j]->tick == tick; ++j)
+        {
+            auto n = ordered[j];
+            if (n->string < 0 || (used & (1 << n->string)))
+                fitsChord = false;
+            else
+            {
+                used |= 1 << n->string;
+                include(n);
+            }
+        }
+        if (!fitsChord || top - bottom > span)
+        {
+            auto begin = ordered.begin() + i, end = ordered.begin() + j;
+            auto [bass, melody] = std::minmax_element(begin, end, [](auto a, auto b) { return a->pitch < b->pitch; });
+            Note *lo = *bass, *hi = *melody;
+            std::stable_sort(begin, end, [](auto a, auto b) { return a->pitch % 12 < b->pitch % 12; });
+            struct Shape
+            {
+                int value = 0, count = 0;
+                std::array<Note *, maxStrings> notes{};
+                std::array<int, maxStrings> pitches{};
+            } best;
+            // Within a fret window, future choices depend only on occupied strings.
+            // Group equal pitch classes so the first occurrence earns a harmony
+            // bonus.
+            for (int shift : {0, 12})
+            {
+                for (int start = first; start <= last; ++start)
+                {
+                    QMap<int, Shape> states;
+                    states[occupied] = Shape{};
+                    QMap<int, Shape> withTone;
+                    for (int k = i; k < j; ++k)
+                    {
+                        auto n = ordered[k];
+                        auto next = withTone;
+                        for (int s = 0; s < strings(); ++s)
+                            for (int delta = -shift; delta <= shift; delta += 12)
+                            {
+                                int pitch = n->pitch + delta, f = fret(pitch, s);
+                                if (pitch < 0 || pitch > 127 || !fits(pitch, s) ||
+                                    (f && (f < start || f > start + span)))
+                                    continue;
+                                int reward = 1000 + (n == hi ? 40000 : 0) + (n == lo ? 20000 : 0) -
+                                             (delta ? (n == hi || n == lo ? 500 : 150) : 0) -
+                                             (s == n->string ? 0 : 10) - f;
+                                auto extend = [&](const QMap<int, Shape> &source, int bonus) {
+                                    for (auto it = source.cbegin(); it != source.cend(); ++it)
+                                    {
+                                        if (it.key() & (1 << s))
+                                            continue;
+                                        auto &candidate = next[it.key() | (1 << s)];
+                                        if (it->value + reward + bonus <= candidate.value)
+                                            continue;
+                                        candidate = it.value();
+                                        candidate.value += reward + bonus;
+                                        ++candidate.count;
+                                        candidate.notes[s] = n;
+                                        candidate.pitches[s] = pitch;
+                                    }
+                                };
+                                extend(states, 100000);
+                                extend(withTone, 0);
+                            }
+                        withTone = next;
+                        if (k + 1 == j || ordered[k + 1]->pitch % 12 != n->pitch % 12)
+                        {
+                            for (auto it = withTone.cbegin(); it != withTone.cend(); ++it)
+                                if (states[it.key()].value < it->value)
+                                    states[it.key()] = it.value();
+                            withTone.clear();
+                        }
+                    }
+                    for (const auto &shape : std::as_const(states))
+                        if (shape.value > best.value)
+                            best = shape;
+                }
+                if (best.count == j - i)
+                    break;
+            }
+            for (int k = i; k < j; ++k)
+                ordered[k]->string = -1;
+            for (int s = 0; s < strings(); ++s)
+                if (auto n = best.notes[s])
+                {
+                    n->string = s;
+                    n->pitch = best.pitches[s];
+                }
+        }
+        for (int k = i; k < j; ++k)
+            if (auto n = ordered[k]; n->string >= 0)
+                held[n->string] = n;
+    }
+    notes.removeIf([](const Note &n) { return n.string < 0; });
+}
+
 // Solve each chord jointly. Reserve occupied strings, including manual fingerings
 // that begin while the chord is still ringing.
-void Track::optimise(int from, int to)
+void Track::optimise(int from, int to, const FretCosts &costs)
 {
     if (!guitar)
         return;
@@ -190,6 +517,8 @@ void Track::optimise(int from, int to)
                     continue;
                 int f = fret(n->pitch, s);
                 int cost = (f ? 3 * qAbs(f - position) + f : 1) - 1000;
+                if (auto it = costs.constFind(n->id); it != costs.cend())
+                    cost += (*it)[s];
                 for (auto state = states.cbegin(); state != states.cend(); ++state)
                 {
                     int mask = state.key();

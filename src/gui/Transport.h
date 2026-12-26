@@ -1,5 +1,6 @@
 #pragma once
 #include "Views.h"
+#include "JazzSampler.h"
 #include <QAudioOutput>
 #include <QMediaPlayer>
 #include <QSoundEffect>
@@ -25,6 +26,9 @@ class Transport : public QObject
         return timer.isActive();
     }
     QAudioOutput audio;
+    JazzSampler jazz;
+    bool sampling = false;
+    bool waitingForBank = false;
   signals:
     void position();
 
@@ -45,6 +49,7 @@ class Transport : public QObject
         double ms;
         int message;
         int noteId = 0;
+        int sample = -1; // -1 MIDI, -2 sampler control, otherwise a bank index
     };
     QVector<Event> events;
     int cursor = 0, section = 0, paused = -1, origin = 0;

@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "MergeTracks.h"
+#include "FretEngine.h"
 #include "Transport.h"
 #include "Studio.h"
 #include "Arrangement.h"
@@ -14,6 +16,9 @@ class Workspace : public QObject
     MainWindow *window;
     Document d;
     Studio *studio = nullptr;
+    FretEngine fretEngine;
+    QComboBox *fretMode = new QComboBox;
+    QSpinBox *editSpan = new QSpinBox;
     Display view;
     Transport transport{d, view};
     Canvas *staff = new Canvas(d, view, View::Staff);
@@ -34,6 +39,7 @@ class Workspace : public QObject
     QLabel *status = new QLabel;
     QAction *play = nullptr, *back = nullptr, *forward = nullptr, *original = nullptr;
     QSettings settings{QSettings::defaultFormat(), QSettings::UserScope, "MT", "Editor"};
+    QAction *mergeAction = nullptr;
     QAction *arrange = nullptr, *cancelRender = nullptr;
     QPushButton *sound = new QPushButton("Sound: MIDI");
     QAction *soundAction = nullptr;
@@ -166,6 +172,18 @@ class Workspace : public QObject
         viewMenu->addAction(agent->toggleViewAction());
         window->findChild<QToolBar *>("transport")->addAction(agent->toggleViewAction());
         studio = new Studio(d, window);
+        for (int i = 0; i < studio->fretMode->count(); ++i)
+            fretMode->addItem(studio->fretMode->itemText(i));
+        fretMode->setCurrentIndex(studio->fretMode->currentIndex());
+        connect(fretMode, &QComboBox::currentIndexChanged, studio->fretMode, &QComboBox::setCurrentIndex);
+        connect(studio->fretMode, &QComboBox::currentIndexChanged, fretMode, &QComboBox::setCurrentIndex);
+        connect(fretMode, &QComboBox::currentIndexChanged, this, [this](int mode) { fretEngine.prepare(mode); });
+        QTimer::singleShot(300, this, [this] { fretEngine.prepare(fretMode->currentIndex()); });
+        auto tabSpan = studio->spanControl();
+        editSpan->setRange(tabSpan->minimum(), tabSpan->maximum());
+        editSpan->setValue(tabSpan->value());
+        connect(editSpan, &QSpinBox::valueChanged, tabSpan, &QSpinBox::setValue);
+        connect(tabSpan, &QSpinBox::valueChanged, editSpan, &QSpinBox::setValue);
         viewMenu->addAction(studio->toggleViewAction());
         window->findChild<QToolBar *>("transport")->addAction(studio->toggleViewAction());
         connect(studio, &Studio::openScore, this, &Workspace::open);
@@ -196,10 +214,13 @@ class Workspace : public QObject
             visible->widget()->setFocus();
         });
         connect(&transport, &Transport::position, this, [this] {
-            if (play->text() != (transport.playing() ? "Pause" : "Play"))
+            const QString label = transport.waitingForBank ? "Cancel loading" : transport.playing() ? "Pause" : "Play";
+            if (play->text() != label)
             {
-                play->setText(transport.playing() ? "Pause" : "Play");
+                play->setText(label);
                 updateTransportIcons();
+                if (!transport.original)
+                    sound->setText(instrumentLabel());
             }
             if (view.playhead >= 0)
             {
@@ -267,6 +288,13 @@ class Workspace : public QObject
         for (auto a : {scoreArea, rollArea, laneArea})
             a->widget()->update(a->viewport()->rect().translated(-a->widget()->pos()));
     }
+    QString instrumentLabel() const
+    {
+        if (transport.waitingForBank || (transport.jazz.isLoading() && JazzSampler::matches(d.score.tracks.at(d.part))))
+            return "Loading Jazz Guitar";
+        const bool jazz = transport.playing() ? transport.sampling : transport.jazz.accepts(d.score.tracks.at(d.part));
+        return jazz ? "Sound: Jazz Guitar" : "Sound: MIDI";
+    }
     void refresh()
     {
         if (!view.showTab(d.track()))
@@ -300,9 +328,9 @@ class Workspace : public QObject
         original->setText(d.track().arrangement ? "AI Audio" : "Original audio");
         original->setEnabled(available);
         soundAction->setVisible(true);
-        sound->setText(original->isChecked() && available ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : "Sound: MIDI");
+        sound->setText(original->isChecked() && available ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : instrumentLabel());
         sound->setEnabled(available);
-        sound->setToolTip(available ? "Switch between MIDI and recorded audio" : "Audio unavailable or still rendering");
+        sound->setToolTip(available ? "Switch between instrument playback and recorded audio" : "Choose instrument sounds in Playback > Sound library");
         if (!available)
             original->setChecked(false);
         int bar = d.score.barAt(d.tick);
@@ -360,6 +388,14 @@ class Workspace : public QObject
     }
     bool eventFilter(QObject *watched, QEvent *e) override
     {
+        // Let the surrounding panel scroll even when a setting has focus.
+        if (e->type() == QEvent::Wheel &&
+            (qobject_cast<QComboBox *>(watched) || qobject_cast<QAbstractSpinBox *>(watched) ||
+             qobject_cast<QSlider *>(watched) || qobject_cast<QDial *>(watched)))
+        {
+            e->ignore();
+            return true;
+        }
         if (play && (e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress))
         {
             auto widget = qobject_cast<QWidget *>(watched);
@@ -430,7 +466,9 @@ class Workspace : public QObject
     QByteArray convert(QString operation, QString input, QString output = {})
     {
         QProcess worker;
-        worker.setProgram(QStandardPaths::findExecutable("python").isEmpty() ? "py" : "python");
+        const auto python = qEnvironmentVariable("MT_PYTHON");
+        worker.setProgram(QFileInfo::exists(python) ? python :
+                          QStandardPaths::findExecutable("python").isEmpty() ? "py" : "python");
         worker.setArguments(
             {"-X", "utf8", QCoreApplication::applicationDirPath() + "/exchange.py", operation, input, output});
         QProgressDialog progress("Converting " + QFileInfo(input).fileName(), "Cancel", 0, 0, window);
@@ -452,7 +490,7 @@ class Workspace : public QObject
             throw std::runtime_error(worker.readAllStandardError().right(1500).constData());
         return worker.readAllStandardOutput();
     }
-    void open(QString path)
+    void open(QString path, int span = -1)
     {
         if (path.isEmpty() || !confirm())
             return;
@@ -474,7 +512,10 @@ class Workspace : public QObject
             if (!native)
                 for (auto &t : incoming.tracks)
                 {
-                    if (t.guitar &&
+                    if (span >= 0 && t.guitar && suffix == "json" &&
+                        std::none_of(t.notes.begin(), t.notes.end(), [](auto &n) { return n.locked; }))
+                        d.report(fretEngine.arrange(t, span, fretMode->currentIndex(), window));
+                    else if (t.guitar &&
                         std::any_of(t.notes.begin(), t.notes.end(), [](auto &n) { return n.string < 0; }))
                     {
                         auto &current = d.track();
@@ -582,6 +623,183 @@ class Workspace : public QObject
             scoreArea->horizontalScrollBar()->setValue(start);
         rollArea->horizontalScrollBar()->setValue(start);
         rollArea->verticalScrollBar()->setValue(Canvas::row(d.pitch) - rollArea->viewport()->height() / 2);
+    }
+
+    void mergeTracks()
+    {
+        QDialog dialog(window);
+        dialog.setWindowTitle("Merge tracks");
+        dialog.setObjectName("mergeTracks");
+        auto layout = new QVBoxLayout(&dialog);
+        auto heading = new QLabel("Choose two or more tracks for a new guitar part.");
+        layout->addWidget(heading);
+        auto list = new QListWidget;
+        list->setObjectName("mergeSources");
+        auto tuning = new QComboBox;
+        tuning->addItem("Standard guitar", -1);
+        int selected = 0;
+        for (int i = 0; i < d.score.tracks.size(); ++i)
+        {
+            const auto &t = d.score.tracks.at(i);
+            QString label = QString("%1   %2   (%3 notes)").arg(i + 1).arg(t.name).arg(t.notes.size());
+            auto item = new QListWidgetItem(label, list);
+            if (t.drums || t.notes.isEmpty())
+            {
+                item->setFlags(Qt::NoItemFlags);
+                continue;
+            }
+            item->setCheckState(Qt::Checked);
+            ++selected;
+            if (t.guitar && !t.bass)
+            {
+                tuning->addItem(QString("Use tuning from %1 · %2").arg(i + 1).arg(t.name), i);
+                if (tuning->count() == 2 || i == d.part)
+                    tuning->setCurrentIndex(tuning->count() - 1);
+            }
+        }
+        if (selected < 2)
+        {
+            delete list;
+            delete tuning;
+            return d.report("Merge needs at least two non-empty pitched tracks.");
+        }
+        layout->addWidget(list);
+        layout->addWidget(tuning);
+        auto info = new QLabel(QString("Overlapping notes of the same pitch can combine within 1/16 of a quarter note "
+                                       "(15–60 ms). Each track contributes at most one attack per group.\n"
+                                       "Fingering uses %1 with a maximum span of %2 frets.")
+                                   .arg(fretMode->currentText())
+                                   .arg(editSpan->value()));
+        info->setWordWrap(true);
+        layout->addWidget(info);
+        auto muteSources = new QCheckBox("Mute selected originals after merging");
+        muteSources->setChecked(true);
+        layout->addWidget(muteSources);
+        auto summary = new QLabel;
+        summary->setObjectName("mergeSummary");
+        summary->setWordWrap(true);
+        layout->addWidget(summary);
+        auto table = new QTableWidget(0, 5);
+        table->setObjectName("mergePreview");
+        table->setHorizontalHeaderLabels({"Bar", "Tracks", "Pitch", "Result", "String / fret"});
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->verticalHeader()->hide();
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->hide();
+        auto changesOnly = new QCheckBox("Show only octave shifts and removals");
+        changesOnly->hide();
+        layout->addWidget(changesOnly);
+        connect(changesOnly, &QCheckBox::toggled, &dialog, [table](bool checked) {
+            for (int i = 0; i < table->rowCount(); ++i)
+                table->setRowHidden(i, checked && !table->item(i, 3)->data(Qt::UserRole).toBool());
+        });
+        layout->addWidget(table, 2);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto preview = buttons->addButton("Preview", QDialogButtonBox::ActionRole);
+        auto create = buttons->addButton("Create guitar track", QDialogButtonBox::AcceptRole);
+        create->setObjectName("mergeCreate");
+        preview->setObjectName("mergePreviewButton");
+        create->setEnabled(false);
+        layout->addWidget(buttons);
+        auto reset = [=] {
+            create->setEnabled(false);
+            table->hide();
+            changesOnly->hide();
+            summary->clear();
+            int count = 0;
+            for (int i = 0; i < list->count(); ++i)
+                count += list->item(i)->checkState() == Qt::Checked;
+            preview->setEnabled(count >= 2);
+        };
+        connect(list, &QListWidget::itemChanged, &dialog, reset);
+        connect(tuning, &QComboBox::currentIndexChanged, &dialog, reset);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(create, &QPushButton::clicked, &dialog, &QDialog::accept);
+        MergePlan plan;
+        QVector<int> parts;
+        const int revision = d.editRevision();
+        connect(preview, &QPushButton::clicked, &dialog, [&] {
+            parts.clear();
+            for (int i = 0; i < list->count(); ++i)
+                if (list->item(i)->checkState() == Qt::Checked)
+                    parts.append(i);
+            if (parts.size() < 2 || d.editRevision() != revision)
+                return;
+            preview->setEnabled(false);
+            create->setEnabled(false);
+            plan = mergeParts(d.score, parts, tuning->currentData().toInt());
+            const auto before = plan.guitar.notes;
+            auto &target = plan.guitar;
+            const auto engine = fretEngine.arrange(target, editSpan->value(), fretMode->currentIndex(), &dialog);
+            QHash<int, const Note *> after;
+            for (const auto &n : std::as_const(target.notes))
+                after.insert(n.id, &n);
+            int shifted = 0, row = 0;
+            changesOnly->setChecked(false);
+            table->setRowCount(0);
+            table->setRowCount(before.size());
+            for (const auto &n : before)
+            {
+                auto out = after.value(n.id);
+                const bool changed = out && n.pitch != out->pitch;
+                shifted += changed;
+                QStringList inputs;
+                for (int part : plan.sources.value(n.id))
+                    inputs.append(QString::number(part + 1));
+                QString result = !out                ? "Removed"
+                                 : changed           ? pitchName(out->pitch)
+                                 : inputs.size() > 1 ? "Combined"
+                                                     : "Kept";
+                QString tab =
+                    out ? QString("%1 / %2").arg(out->string + 1).arg(target.fret(out->pitch, out->string)) : "—";
+                QStringList cells{QString::number(d.score.barAt(n.tick) + 1), inputs.join(", "), pitchName(n.pitch),
+                                  result, tab};
+                for (int col = 0; col < cells.size(); ++col)
+                {
+                    auto cell = new QTableWidgetItem(cells[col]);
+                    if (col == 3)
+                        cell->setData(Qt::UserRole, !out || changed);
+                    if (!out || changed)
+                    {
+                        auto font = cell->font();
+                        font.setBold(true);
+                        cell->setFont(font);
+                    }
+                    table->setItem(row, col, cell);
+                }
+                ++row;
+            }
+            summary->setText(QString("%1 input notes · %2 duplicates combined · %3 octave shifts · %4 removed · "
+                                     "%5 output notes\n%6")
+                                 .arg(plan.inputCount)
+                                 .arg(plan.inputCount - before.size())
+                                 .arg(shifted)
+                                 .arg(before.size() - target.notes.size())
+                                 .arg(target.notes.size())
+                                 .arg(engine));
+            changesOnly->setVisible(shifted || before.size() != target.notes.size());
+            table->show();
+            dialog.resize(dialog.width(), qMax(dialog.height(), 610));
+            preview->setEnabled(true);
+            create->setEnabled(!target.notes.isEmpty());
+        });
+        dialog.resize(610, 390);
+        if (dialog.exec() != QDialog::Accepted || plan.guitar.notes.isEmpty() || d.editRevision() != revision)
+            return;
+        transport.stop();
+        original->setChecked(false);
+        d.change([&] {
+            if (muteSources->isChecked())
+                for (int i : parts)
+                    d.score.tracks[i].mute = true;
+            d.score.nextId = plan.nextId;
+            d.score.tracks.append(std::move(plan.guitar));
+            d.part = d.score.tracks.size() - 1;
+            d.selection.clear();
+        });
+        chooseTrack(d.part);
+        studio->refreshTunings();
     }
 
     void instrument(bool create)
@@ -872,6 +1090,41 @@ class Workspace : public QObject
                         request["duration"].toDouble() < 60 ? "4096" : "16384"});
     }
 
+    void regenerateTab()
+    {
+        const auto &track = d.track();
+        if (!track.guitar || track.drums)
+            return d.report("Choose a fretted track to generate TAB.");
+        if (std::any_of(track.notes.begin(), track.notes.end(), [](auto &n) { return n.locked; }))
+        {
+            d.change([this] { d.track().optimise(); });
+            return d.report("Locked fingerings preserved. Unlock them to apply the fret span.");
+        }
+        auto arranged = track;
+        const auto engine = fretEngine.arrange(arranged, editSpan->value(), fretMode->currentIndex(), window);
+        QHash<int, int> pitches;
+        for (const auto &n : track.notes)
+            pitches.insert(n.id, n.pitch);
+        int shifted = 0;
+        for (const auto &n : arranged.notes)
+            shifted += pitches.value(n.id) != n.pitch;
+        int removed = track.notes.size() - arranged.notes.size();
+        if ((shifted || removed) &&
+            QMessageBox::question(window, "Regenerate TAB",
+                                  QString("Apply a maximum span of %1 frets to this track?\n\n"
+                                          "Notes shifted by an octave: %2\nNotes removed: %3")
+                                      .arg(editSpan->value()).arg(shifted).arg(removed),
+                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+        d.change([&] {
+            d.track() = std::move(arranged);
+            QSet<int> remaining;
+            for (const auto &n : d.track().notes)
+                remaining.insert(n.id);
+            d.selection.intersect(remaining);
+        });
+        d.report(engine);
+    }
     void setupMenus()
     {
         auto file = window->menuBar()->addMenu("&File");
@@ -1013,7 +1266,7 @@ class Workspace : public QObject
                     n.locked = !n.locked;
             });
         });
-        action(edit, "Regenerate TAB", {}, [this] { d.change([&] { d.track().optimise(); }); });
+        action(edit, "Regenerate TAB", {}, [this] { regenerateTab(); });
         action(edit, "Quantise to grid", QKeySequence("Q"), [this] {
             d.editNotes(
                 [&](Note &n) {
@@ -1053,6 +1306,8 @@ class Workspace : public QObject
         cancelRender = track->addAction("Cancel YuE2 render", this, [this] { renderer.kill(); });
         cancelRender->setVisible(false);
         action(track, "Add track...", QKeySequence("Ctrl+Shift+Ins"), [this] { instrument(true); });
+        mergeAction = action(track, "Merge tracks...", {}, [this] { mergeTracks(); });
+        mergeAction->setObjectName("mergeTracksAction");
         action(track, "Instrument and tuning...", {}, [this] { instrument(false); });
         action(track, "Mute / unmute", {}, [this] { d.change([&] { d.track().mute = !d.track().mute; }); });
         action(track, "Remove track", QKeySequence("Del"), [this] { removeTrack(d.part); });
@@ -1064,6 +1319,38 @@ class Workspace : public QObject
             action(layout, "Fretboard", QKeySequence("Ctrl+F6"), [this] { neck->setVisible(neck->isHidden()); });
         fret->setCheckable(true);
         auto playback = window->menuBar()->addMenu("&Playback");
+        auto library = playback->addMenu("Sound library");
+        auto jazzAction = library->addAction("Use local Jazz Guitar for MIDI program 26");
+        jazzAction->setCheckable(true);
+        const auto detected = JazzSampler::discover();
+        const QString bank = settings.value("jazzBank", detected).toString();
+        jazzAction->setChecked(settings.value("jazzEnabled", QFileInfo::exists(bank)).toBool());
+        auto browse = library->addAction("Choose Jazz-Guitar.gp7bank...");
+        auto state = library->addAction("Windows MIDI");
+        state->setEnabled(false);
+        connect(&transport.jazz, &JazzSampler::changed, this, [this, state] {
+            state->setText(transport.jazz.status());
+            if (!transport.original)
+                sound->setText(instrumentLabel());
+        });
+        auto load = [this, detected](bool enabled) {
+            transport.stop();
+            settings.setValue("jazzEnabled", enabled);
+            transport.jazz.load(enabled ? settings.value("jazzBank", detected).toString() : QString());
+        };
+        connect(jazzAction, &QAction::toggled, this, load);
+        connect(browse, &QAction::triggered, this, [this, detected, jazzAction, load] {
+            const auto file = QFileDialog::getOpenFileName(window, "Choose a local Jazz Guitar bank",
+                settings.value("jazzBank", detected).toString(), "Jazz Guitar (Jazz-Guitar.gp7bank)");
+            if (file.isEmpty())
+                return;
+            settings.setValue("jazzBank", file);
+            QSignalBlocker block(jazzAction);
+            jazzAction->setChecked(true);
+            load(true);
+        });
+        if (jazzAction->isChecked())
+            transport.jazz.load(bank);
         auto written = playback->addAction("Use written MIDI timing");
         written->setCheckable(true);
         connect(written, &QAction::toggled, this, [this](bool checked) {
@@ -1084,7 +1371,7 @@ class Workspace : public QObject
         original->setCheckable(true);
         connect(original, &QAction::toggled, this, [this](bool value) {
             transport.switchAudio(value);
-            sound->setText(value ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : "Sound: MIDI");
+            sound->setText(value ? (d.track().arrangement ? "Sound: AI Audio" : "Sound: Original audio") : instrumentLabel());
         });
     }
     QAction *rewindAction = nullptr, *stopAction = nullptr;
@@ -1520,7 +1807,16 @@ class Workspace : public QObject
             });
         });
         connect(button(edit, 1, 1, "Auto TAB"), &QPushButton::clicked, this,
-                [this] { d.change([this] { d.track().optimise(); }); });
+                [this] { regenerateTab(); });
+        editSpan->setObjectName("editMaxFretSpan");
+        editSpan->setToolTip("Highest minus lowest held fret, excluding open strings. Click Auto TAB to apply.");
+        auto spanLabel = new QLabel("Max fret span");
+        spanLabel->setBuddy(editSpan);
+        edit->addWidget(spanLabel, 2, 0);
+        edit->addWidget(editSpan, 2, 1);
+        fretMode->setObjectName("fretEngine");
+        fretMode->setToolTip("Fingering engine for Auto TAB and new TAB scores. Vulkan falls back to CPU.");
+        edit->addWidget(fretMode, 3, 0, 1, 2);
         auto composition = section("Composition");
         connect(button(composition, 0, 0, "Meter / repeats"), &QPushButton::clicked, this,
                 [this] { barSettings(); });
@@ -1717,7 +2013,7 @@ class Workspace : public QObject
                             if (next && next->pitch < n.pitch)
                                 effect = "Pull-off";
                         }
-                        n.technique = n.technique == effect ? QString() : effect;
+                        n.setEffect(effect, !n.hasEffect(effect));
                     });
                 };
                 bind(key, apply);
@@ -1726,7 +2022,7 @@ class Workspace : public QObject
             }
             b->setToolTip(key.isEmpty() ? name : name + "  " + key);
             connect(b, &QPushButton::clicked, this, [this, name](bool checked) {
-                d.editNotes([&](Note &n) { n.technique = checked ? name : QString(); });
+                d.editNotes([&](Note &n) { n.setEffect(name, checked); });
             });
             b->setCheckable(name != "Clear");
             effectGroup->addButton(b);
@@ -1736,11 +2032,12 @@ class Workspace : public QObject
             if (!d.selection.isEmpty())
                 for (const auto &note : std::as_const(d.track().notes))
                     if (d.selection.contains(note.id))
-                        active.insert(note.technique);
+                        for (const auto &effect : note.effects())
+                            active.insert(effect);
             for (auto button : effectGroup->buttons())
             {
                 button->setEnabled(!d.selection.isEmpty());
-                button->setChecked(active.size() == 1 && active.contains(button->accessibleName()));
+                button->setChecked(active.contains(button->accessibleName()));
             }
         };
         connect(&d, &Document::changed, this, updateEffects);
@@ -1776,6 +2073,7 @@ class Workspace : public QObject
         connect(sound, &QPushButton::clicked, this, [this] { original->setChecked(!original->isChecked()); });
 
         strip->addAction("+ Track", this, [this] { instrument(true); });
+        strip->addAction(mergeAction);
         strip->addAction("Instrument", this, [this] { instrument(false); });
         mute = strip->addAction("Mute", this, [this] { d.change([this] { d.track().mute = !d.track().mute; }); });
         mute->setCheckable(true);

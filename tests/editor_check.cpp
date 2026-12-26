@@ -1,9 +1,12 @@
 #include "gui/MainWindow.h"
+#include "gui/Studio.h"
+#include "gui/FretEngine.h"
 #include "gui/Arrangement.h"
 #include "gui/AgentPanel.h"
 #include "gui/Views.h"
 #include "gui/MuseEngraving.h"
 #include <QTest>
+#include <QtTest/qtestwheel.h>
 #include <QSignalSpy>
 
 using namespace mt;
@@ -81,6 +84,33 @@ int main(int argc, char **argv)
         CHECK(overlapEngine.current());
         CHECK(overlapEngine.x(0, 0) < overlapEngine.x(240, 0));
         CHECK(overlapEngine.x(240, 0) < overlapEngine.x(480, 0));
+
+        // A low guitar E must survive the SVG crop without appearing above the next staff.
+        Score low;
+        low.bars = {Bar{4, 4}, Bar{4, 4}};
+        low.tracks[0].guitar = true;
+        low.tracks[0].notes = {Note{1, 480, 480, 28, 5}, Note{2, 1920, 480, 64, 0}};
+        low.rebuild();
+        StaffRhythm lowRhythm;
+        lowRhythm.rebuild(low, low.tracks[0]);
+        MuseEngraving rows(nullptr);
+        rows.request(low, 0, lowRhythm, 950, 1);
+        CHECK(QTest::qWaitFor([&] { return rows.current(); }, 30000));
+        CHECK(rows.starts().size() == 2);
+        auto hasInk = [&](int row, QRect region) {
+            QImage image(1100, 260, QImage::Format_RGB32);
+            image.fill(Qt::white);
+            QPainter painter(&image);
+            rows.draw(painter, row, 83, 239);
+            painter.end();
+            for (int y = region.top(); y <= region.bottom(); ++y)
+                for (int x = region.left(); x <= region.right(); ++x)
+                    if (qGray(image.pixel(x, y)) < 128)
+                        return true;
+            return false;
+        };
+        CHECK(hasInk(0, QRect(rows.x(480, 0) - 12, 210, 24, 11)));
+        CHECK(!hasInk(1, QRect(150, 6, 780, 42)));
     }
     {
         Display display;
@@ -185,7 +215,34 @@ int main(int argc, char **argv)
             rollDoc.undo();
         CHECK(rollDoc.score == score);
     }
+    if (FretEngine engine; engine.available())
+    {
+        Track example;
+        example.notes = {{1, 0, 120, 68, 0}, {2, 0, 120, 64, 1}, {3, 0, 120, 57, 2},
+                         {4, 120, 120, 68, 3}, {5, 240, 120, 63, 4}};
+        for (int mode : {0, 1})
+        {
+            Track t = example;
+            auto backend = engine.arrange(t, 5, mode, nullptr);
+            qInfo() << backend;
+            CHECK(backend.startsWith("Open Fret"));
+            CHECK(mode == 0 || backend.endsWith("CPU"));
+            CHECK(t.notes.size() == 5 && t.notes[3].string == 0 && t.notes[4].string == 1);
+            for (int i = 0; i < 5; ++i)
+                CHECK(t.notes[i].pitch == example.notes[i].pitch && t.notes[i].tick == example.notes[i].tick);
+        }
+        example.tuning[0] = 99;
+        CHECK(engine.arrange(example, 5, 1, nullptr).startsWith("Built-in TAB"));
+    }
     MainWindow window;
+    auto editSpan = window.findChild<QSpinBox *>("editMaxFretSpan");
+    auto spanStudio = window.findChild<Studio *>();
+    CHECK(editSpan && spanStudio);
+    int originalSpan = spanStudio->spanControl()->value();
+    editSpan->setValue(originalSpan == 6 ? 5 : 6);
+    CHECK(spanStudio->spanControl()->value() == editSpan->value());
+    spanStudio->spanControl()->setValue(originalSpan);
+    CHECK(editSpan->value() == originalSpan);
     window.show();
     if (argc > 1)
         QTimer::singleShot(160, &window, [] {
@@ -367,6 +424,23 @@ int main(int argc, char **argv)
     transcribe->click();
     QTest::qWait(30);
     CHECK(window.findChild<QLineEdit *>("sheetSource")->isVisible() && studio->isVisible());
+    {
+        QScrollArea panel;
+        auto tuning = new QComboBox;
+        tuning->setEditable(true);
+        tuning->addItems({"Standard", "Standard 7", "Standard 8"});
+        tuning->setFixedSize(160, 300);
+        panel.setWidget(tuning);
+        panel.resize(200, 120);
+        panel.show();
+        tuning->setFocus();
+        QTest::qWait(30);
+        QTest::wheelEvent(panel.windowHandle(), tuning->mapTo(&panel, QPoint(10, 10)), {0, -120});
+        CHECK(tuning->currentIndex() == 0);
+        CHECK(panel.verticalScrollBar()->value() > 0);
+    }
+    window.activateWindow();
+    CHECK(QTest::qWaitForWindowActive(&window));
     if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
         window.grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".transcription.png");
     transcribe->click();
@@ -844,5 +918,61 @@ int main(int argc, char **argv)
     recentSettings.sync();
     CHECK(recentSettings.value("recentProjects").toStringList().isEmpty());
     CHECK(!recentMenu->actions().last()->isEnabled());
+    if (argc == 1)
+    {
+        auto &window = recentWindow;
+        auto doc = recentDoc;
+        const auto prior = doc->score;
+        Score parts;
+        parts.tracks.resize(3);
+        parts.nextId = 5;
+        parts.tracks[0].guitar = parts.tracks[1].guitar = false;
+        parts.tracks[0].notes = {{1, 0, 240, 64}};
+        parts.tracks[1].notes = {{2, 5, 240, 64}, {3, 480, 240, 1}};
+        parts.tracks[2].notes = {{4, 0, 240, 59}};
+        parts.tracks[1].mute = true;
+        doc->replace(parts);
+        auto merge = window.findChild<QAction *>("mergeTracksAction");
+        CHECK(merge);
+        for (bool apply : {false, true})
+        {
+            bool valid = false;
+            QTimer::singleShot(0, &window, [&] {
+                auto dialog = window.findChild<QDialog *>("mergeTracks");
+                if (!dialog)
+                    return;
+                auto preview = dialog->findChild<QPushButton *>("mergePreviewButton");
+                auto create = dialog->findChild<QPushButton *>("mergeCreate");
+                auto table = dialog->findChild<QTableWidget *>("mergePreview");
+                auto list = dialog->findChild<QListWidget *>("mergeSources");
+                if (preview && create && table && list && !create->isEnabled())
+                {
+                    preview->click();
+                    valid = table->rowCount() == 3 && create->isEnabled() &&
+                            table->item(2, 3)->text() == "Removed";
+                    list->item(0)->setCheckState(Qt::Unchecked);
+                    valid &= !create->isEnabled();
+                    list->item(0)->setCheckState(Qt::Checked);
+                    preview->click();
+                }
+                if (apply && valid && create->isEnabled())
+                    create->click();
+                else
+                    dialog->reject();
+            });
+            merge->trigger();
+            CHECK(valid);
+            if (!apply)
+                CHECK(doc->score == parts);
+        }
+        CHECK(doc->part == 3 && doc->track().notes.size() == 2 && doc->score.validate().isEmpty());
+        CHECK(doc->score.tracks[0].mute && doc->score.tracks[2].mute && !doc->track().mute);
+        CHECK(doc->score.tracks[0].notes == parts.tracks[0].notes);
+        doc->undo();
+        CHECK(doc->score == parts);
+        doc->undo(true);
+        CHECK(doc->score.tracks.size() == 4);
+        doc->replace(prior);
+    }
     recentWindow.close();
 }

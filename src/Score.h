@@ -22,6 +22,25 @@ struct Note
     int sourceTick = -1, sourceLength = 0, sourceVelocity = 0;
     bool edited = false;
     int tuplet = 0;
+    QStringList effects() const { return technique.split('|', Qt::SkipEmptyParts); }
+    bool hasEffect(const QString &name) const { return technique == name || (technique.contains('|') && effects().contains(name)); }
+    void setEffect(const QString &name, bool enabled)
+    {
+        auto list = effects();
+        if (name == "Clear")
+            list.clear();
+        else if (!enabled)
+            list.removeAll(name);
+        else if (!list.contains(name))
+        {
+            if (name.contains("harmonic", Qt::CaseInsensitive))
+                list.removeIf([](const QString &e) { return e.contains("harmonic", Qt::CaseInsensitive); });
+            if (name == "Hammer-on" || name == "Pull-off")
+                list.removeAll(name == "Hammer-on" ? "Pull-off" : "Hammer-on");
+            list.append(name);
+        }
+        technique = list.join('|');
+    }
     int start() const
     {
         return qMax(0, tick + offset);
@@ -39,6 +58,8 @@ struct Control
     bool operator==(const Control &) const = default;
 };
 
+using FretCosts = QHash<int, std::array<int, maxStrings>>;
+
 struct Track
 {
     QString name = "Guitar";
@@ -52,6 +73,24 @@ struct Track
     int openPitch(int s) const
     {
         return tuning.at(s) + ((partialMask & (1 << s)) ? qMax(capo, partialCapo) : capo);
+    }
+    int playbackPitch(const Note &n) const
+    {
+        if (!n.technique.contains("harmonic", Qt::CaseInsensitive))
+            return n.pitch;
+        if (n.hasEffect("Natural harmonic") && n.string >= 0 && n.string < strings())
+        {
+            const int open = openPitch(n.string);
+            switch (n.pitch - open)
+            {
+            case 12: return qMin(127, open + 12);
+            case 7: case 19: return qMin(127, open + 19);
+            case 5: case 24: return qMin(127, open + 24);
+            case 4: case 9: case 16: return qMin(127, open + 28);
+            case 3: return qMin(127, open + 31);
+            }
+        }
+        return qMin(127, n.pitch + 12);
     }
     QString retune(const Track &before, bool keep);
     QVector<Note> notes;
@@ -67,7 +106,8 @@ struct Track
         return string >= 0 && string < strings() && fret(pitch, string) >= low && fret(pitch, string) <= high;
     }
     Note *find(int id);
-    void optimise(int from = 0, int to = maxTick);
+    void optimise(int from = 0, int to = maxTick, const FretCosts &costs = {});
+    void arrangeTab(int span, const FretCosts &costs = {});
     bool operator==(const Track &) const = default;
 };
 

@@ -30,6 +30,7 @@ add_library(mt_editor STATIC
     src/gui/MuseEngraving.cpp
     src/gui/Tuning.cpp
     src/gui/Transport.cpp
+    src/gui/JazzSampler.cpp
     src/gui/Studio.cpp
     src/gui/Studio.h
 )
@@ -46,6 +47,11 @@ add_custom_target(mt_exchange ALL
 )
 set_target_properties(MTApplication PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
 add_dependencies(MTApplication mt_exchange)
+if(YUE_DIR)
+    add_subdirectory(src/vulkan)
+    set_target_properties(mt-transcribe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    add_dependencies(MTApplication mt-transcribe mt-fret)
+endif()
 add_custom_command(TARGET MTApplication POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/TuxGuitar-LICENSE.txt"
         "$<TARGET_FILE_DIR:MTApplication>/TuxGuitar-LICENSE.txt"
@@ -63,7 +69,13 @@ if(MT_TESTS)
     set_target_properties(editor_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
     target_link_libraries(editor_check PRIVATE mt_editor Qt6::Test)
     qt_add_resources(editor_check "music_test" PREFIX "/" BASE "src/gui" FILES src/gui/Leland.otf src/gui/click.wav src/gui/click-accent.wav)
+    if(TARGET mt-fret)
+        add_dependencies(editor_check mt-fret)
+    endif()
     add_test(NAME editor COMMAND editor_check)
+    add_executable(jazz_check tests/jazz_check.cpp)
+    target_link_libraries(jazz_check PRIVATE mt_editor Qt6::Test)
+    add_test(NAME jazz COMMAND jazz_check)
     set_tests_properties(editor PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 

@@ -89,7 +89,8 @@ void paintTechnique(QPainter &p, const Note &n, int x, int y, int end, int nextP
         static const QMap<QString, QString> marks{
             {"Palm mute", "P.M."}, {"Let ring", "L.R."}, {"Tremolo picking", "///"}, {"Accent", ">"},
             {"Heavy accent", "^"}, {"Trill", "tr"}, {"Tapping", "T"}, {"Slap", "S"}, {"Pop", "P"},
-            {"Natural harmonic", "N.H."}, {"Artificial harmonic", "A.H."},
+            {"Natural harmonic", "N.H."}, {"Artificial harmonic", "AH"},
+            {"Pinch harmonic", "P.H."}, {"Tapped harmonic", "T.H."}, {"Semi harmonic", "S.H."},
             {"Dead note", ""}, {"Ghost note", "( )"}};
         text(p, x, y, marks.value(n.technique, n.technique), 110);
     }
@@ -148,7 +149,7 @@ int Canvas::pitchY(int pitch) const
 }
 int Canvas::tabTop(int index) const
 {
-    return v.showScore(d.track()) ? qMax(base + 42, lowEdges[index] + 32) : 105;
+    return v.showScore(d.track()) ? qMax(base + 42, lowEdges[index] + 42) : 105;
 }
 int Canvas::staffBottom(int index) const
 {
@@ -866,6 +867,16 @@ void Canvas::staff(QPainter &p, QRect area, int index)
     p.setPen(ink);
     barLine(xpos(end) - 18, false, end == d.score.end());
     QMap<int, QVector<int>> accidentalColumns;
+    // Chord tones share the same column. Reserve the bottom row for let ring.
+    QHash<int, QStringList> columnEffects;
+    for (const auto *note : std::as_const(notes))
+        for (const auto &effect : note->effects())
+        {
+            auto &column = columnEffects[note->tick];
+            if (!column.contains(effect))
+                column.append(effect);
+        }
+    QHash<int, QSet<QString>> drawnEffects;
     for (const auto *note : std::as_const(notes))
     {
         const Note &n = *note;
@@ -925,7 +936,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
                       x - 14 - 11 * slot, y - (alteration < 0 ? 5 : 0), 26);
             }
             int value = duration.ticks;
-            if (n.technique == "Dead note")
+            if (n.hasEffect("Dead note"))
                 symbol(0xe0a9, x, y);
             else if (n.technique.contains("harmonic", Qt::CaseInsensitive))
                 symbol(0xe0db, x, y);
@@ -970,31 +981,58 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         if (!n.technique.isEmpty())
         {
             p.setFont(small);
-            int markY = tab ? tabTop(index) - 17 : qMin(base - 68, stem.highest - 44);
-            paintTechnique(p, n, x, markY, xpos(n.tick + n.length), rhythm.nextPitch.value(n.id, n.pitch));
+            const int baseline = tab ? tabTop(index) - 15 : qMin(base - 68, stem.highest - 44);
+            auto &drawn = drawnEffects[n.tick];
+            const auto &column = columnEffects[n.tick];
+            Note mark = n;
+            for (const auto &effect : n.effects())
+            {
+                if (drawn.contains(effect))
+                    continue;
+                drawn.insert(effect);
+                int row = drawn.size() - 1;
+                if (column.contains("Let ring"))
+                    row = effect == "Let ring" ? 0 : drawn.size() - drawn.contains("Let ring");
+                const int markY = baseline - row * p.fontMetrics().height();
+                mark.technique = effect;
+                paintTechnique(p, mark, x, markY, xpos(n.tick + n.length), rhythm.nextPitch.value(n.id, n.pitch));
+            }
         }
         if (tab && n.string >= 0)
         {
             int ty = tabTop(index) + n.string * v.tabSpacing;
             p.setFont(number);
-            auto fret = QString::number(d.track().fret(n.pitch, n.string));
-            if (n.technique == "Dead note")
+            const int stopped = d.track().fret(n.pitch, n.string);
+            auto fret = QString::number(stopped);
+            QString touch;
+            if (n.hasEffect("Dead note"))
                 fret = "x";
-            if (n.technique == "Ghost note")
+            if (n.hasEffect("Ghost note"))
                 fret = "(" + fret + ")";
-            if (n.technique.contains("harmonic", Qt::CaseInsensitive))
+            // The octave artificial harmonic is touched twelve frets above the stopped note.
+            if (n.hasEffect("Artificial harmonic"))
+                touch = QString("<%1>").arg(stopped + 12);
+            else if (n.technique.contains("harmonic", Qt::CaseInsensitive))
                 fret = "<" + fret + ">";
             int half = p.fontMetrics().horizontalAdvance(fret) / 2 + 3;
-            p.fillRect(QRect(x - half, ty - 7, 2 * half, 14), playing    ? QColor("#ffe1ae")
+            QFont touchFont = number;
+            touchFont.setPixelSize(10);
+            const int extra = touch.isEmpty() ? 0 : QFontMetrics(touchFont).horizontalAdvance(touch) + 2;
+            p.fillRect(QRect(x - half, ty - 7, 2 * half + extra, 14), playing    ? QColor("#ffe1ae")
                                                               : selected ? QColor("#cae6ff")
                                                                          : paper);
             if (v.tabTies && n.tie)
                 p.drawArc(QRect(x, ty, tieWidth, 12), 180 * 16, 180 * 16);
             text(p, x, ty, fret);
+            if (!touch.isEmpty())
+            {
+                p.setFont(touchFont);
+                p.drawText(QRect(x + half - 2, ty - 8, extra, 16), Qt::AlignCenter, touch);
+            }
             if (v.tabLocks && n.locked)
             {
                 p.setBrush(color);
-                p.drawEllipse(QPoint(x + 10, ty - 6), 2, 2);
+                p.drawEllipse(QPoint(x + 10 + extra, ty - 6), 2, 2);
                 p.setBrush(Qt::NoBrush);
             }
         }
@@ -1850,7 +1888,7 @@ void Canvas::keyPressEvent(QKeyEvent *e)
                         if (key == Qt::Key_L)
                             n.tie = !n.tie;
                         else
-                            n.technique = n.technique == "Palm mute" ? "" : "Palm mute";
+                            n.setEffect("Palm mute", !n.hasEffect("Palm mute"));
                     }
             });
             return;
