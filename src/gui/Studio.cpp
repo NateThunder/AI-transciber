@@ -47,6 +47,12 @@ QWidget *line(QWidget *a, QWidget *b)
 }
 } // namespace
 
+static QString bandPython(const QString &folder)
+{
+    const auto base = folder + "/.runtime/full-band/";
+    const auto embedded = base + "python.exe";
+    return QFileInfo::exists(embedded) ? embedded : base + "Scripts/python.exe";
+}
 Studio::Studio(Document &document, QMainWindow *parent) : QDockWidget("Assistant", parent), doc(document)
 {
     setObjectName("studio");
@@ -298,7 +304,7 @@ void Studio::locate()
     if (dir.isEmpty())
         return;
     if (!QFileInfo::exists(dir + "/LocalScore/backend.py") ||
-        !QFileInfo::exists(dir + "/.runtime/full-band/Scripts/python.exe"))
+        !QFileInfo::exists(bandPython(dir)))
     {
         status->setText("Select a SheetSage2 folder with LocalScore/backend.py and its Python runtime.");
         return;
@@ -356,7 +362,7 @@ void Studio::run()
     }
     else if (path.isEmpty() || !QFileInfo::exists(path))
         return status->setText("Select audio, a notation folder or a YouTube video.");
-    if (!QFileInfo::exists(root + "/.runtime/full-band/Scripts/python.exe") ||
+    if (!QFileInfo::exists(bandPython(root)) ||
         !QFileInfo::exists(root + "/LocalScore/backend.py"))
         return status->setText("Locate the SheetSage2 installation first.");
     if (!youtube && QFileInfo(path).isDir() && (band->isChecked() || guitar->isChecked()))
@@ -455,7 +461,7 @@ void Studio::launch(QStringList args)
     env.insert("PYTHONIOENCODING", "utf-8");
     worker.setProcessEnvironment(env);
     worker.setWorkingDirectory(root);
-    worker.start(root + "/.runtime/full-band/Scripts/python.exe", args);
+    worker.start(bandPython(root), args);
 }
 void Studio::readOutput(bool flush)
 {

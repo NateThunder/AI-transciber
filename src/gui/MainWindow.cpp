@@ -430,7 +430,9 @@ class Workspace : public QObject
     QByteArray convert(QString operation, QString input, QString output = {})
     {
         QProcess worker;
-        worker.setProgram(QStandardPaths::findExecutable("python").isEmpty() ? "py" : "python");
+        const auto python = qEnvironmentVariable("MT_PYTHON");
+        worker.setProgram(QFileInfo::exists(python) ? python :
+                          QStandardPaths::findExecutable("python").isEmpty() ? "py" : "python");
         worker.setArguments(
             {"-X", "utf8", QCoreApplication::applicationDirPath() + "/exchange.py", operation, input, output});
         QProgressDialog progress("Converting " + QFileInfo(input).fileName(), "Cancel", 0, 0, window);

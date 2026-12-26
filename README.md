@@ -6,14 +6,31 @@ See [MT architecture](ARCHITECTURE.md) for score playback and platform support.
 
 ## Download and install (Windows)
 
-Download the current editor source as a [ZIP archive](https://github.com/NateThunder/AI-transciber/archive/refs/heads/feature/score-editor-studio.zip) and extract it, or clone the development branch with Git:
+**[Download MT-Setup.exe](https://github.com/NateThunder/AI-transciber/releases/latest/download/MT-Setup.exe)** for Windows x64, or get the [portable editor ZIP](https://github.com/NateThunder/AI-transciber/releases/latest/download/MT-Portable.zip). Extract the portable ZIP completely before opening MT Application.exe. The portable edition uses locally installed Python and MuseScore for file exchange and rendering.
+
+Run the installer with an internet connection and Windows App Installer (WinGet). Choose the editor folder, then enter a short writable AI folder such as `D:\MT-AI` at the console prompt. Allow at least 25 GB of free space for downloads, extraction and models. Setup downloads and verifies Local Score and YuE2, installs missing dependencies and opens the editor. Rerun Configure MT Application from the Start menu to resume after interruption. AI files are kept separately when uninstalling.
+
+Guitar separation requires Ubuntu on WSL2. Setup asks before enabling it. If Windows requests a reboot, finish Ubuntu initialization and rerun configuration. The editor and other transcription modes can run without WSL. AI Chat requires a separate Codex sign-in.
+
+### Build from a clone
+
+Download the [installer branch ZIP](https://github.com/NateThunder/AI-transciber/archive/refs/heads/installer.zip) or clone it and double-click **Setup.bat** in the extracted folder.
 
 ```powershell
-git clone --branch feature/score-editor-studio https://github.com/NateThunder/AI-transciber.git
+git clone --branch installer https://github.com/NateThunder/AI-transciber.git
 cd AI-transciber
+.\Setup.bat
 ```
 
-The project is currently distributed as source code. Build it using the instructions below. The download excludes the separately installed transcription backend and model weights.
+Source setup detects or installs build tools and Qt, builds Release, runs both CTest checks and deploys the Qt runtime before configuring AI. For a developer build without AI downloads, run `powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -BuildOnly`.
+
+### Installed components
+
+- Visual Studio 2022 C++ and Windows SDK, Git, CMake, Ninja, Qt 6.12 MSVC x64 and FFmpeg support the source build.
+- MuseScore Studio 4, Python with mido and PyGuitarPro, Node.js and yt-dlp support rendering, exchange and media input.
+- Local Score includes separate CPU PyTorch environments for SheetSage2 and YourMT3. The guitar integration uses TabSampler, Demucs and Basic Pitch.
+- YuE2 uses GGML with CPU and Vulkan builds, YuE2-3B-Q5_K_M and YuE2-Vae-F32. The development machine uses AMD Radeon 780M and Vulkan SDK 1.4.370.0. Setup checks Vulkan device discovery and sets `MT_YUE2_DIR` and `MT_PYTHON` for the current user.
+- Browser development separately uses Qt wasm_singlethread, Emscripten 5.0.5, Node.js/npm and Netlify CLI.
 
 ### Requirements
 
