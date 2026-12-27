@@ -223,9 +223,9 @@ QWidget *Studio::transcriber()
                      "notes by an octave or omit notes to fit, even in exact mode.");
     connect(span, &QSpinBox::valueChanged, this, [this](int value) { settings.setValue("tabMaxSpan", value); });
     t->addRow("Max fret span", span);
-    fretMode->addItems({"Open Fret (Vulkan)", "Open Fret (CPU)", "Built-in"});
-    fretMode->setCurrentIndex(qBound(0, settings.value("fretMode", 0).toInt(), 2));
-    connect(fretMode, &QComboBox::currentIndexChanged, this, [this](int i) { settings.setValue("fretMode", i); });
+    fretMode->addItems({"Open Fret (Vulkan)", "Open Fret (CPU)", "Built-in", "MIDI2Tab"});
+    fretMode->setCurrentIndex(qBound(0, settings.value("fretModeV2", 3).toInt(), 3));
+    connect(fretMode, &QComboBox::currentIndexChanged, this, [this](int i) { settings.setValue("fretModeV2", i); });
     t->addRow("Fingering", fretMode);
     choose(t, "Difficulty", "tab-difficulty", {"intermediate", "beginner", "advanced", "custom"});
     choose(t, "Position", "tab-position", {"auto", "low", "middle", "high"});

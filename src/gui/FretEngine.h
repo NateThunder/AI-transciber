@@ -63,13 +63,21 @@ class FretEngine
     bool available() const { return QFileInfo::exists(program); }
     void prepare(int mode)
     {
-        if (mode == 2 || !available())
+        if (mode >= 2 || !available())
             stop();
         else
             start(mode == 1);
     }
     QString arrange(Track &track, int span, int mode, QWidget *parent)
     {
+        if (mode == 3)
+        {
+            if (!track.midi2tab(span))
+                return "MIDI2Tab ? incompatible locks, fingering unchanged";
+            const auto missing = std::count_if(track.notes.cbegin(), track.notes.cend(),
+                                               [](const Note &n) { return n.string < 0; });
+            return QString("MIDI2Tab ? %1 unassigned notes").arg(missing);
+        }
         auto fallback = [&](QString reason) {
             track.arrangeTab(span);
             return "Built-in TAB · " + reason;

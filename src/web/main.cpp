@@ -115,7 +115,7 @@ EMSCRIPTEN_KEEPALIVE int loadProject(int midi)
             auto score = Score::parse(bytes);
             if (midi)
                 for (auto &track : score.tracks)
-                    track.optimise();
+                    track.midi2tab(5);
             doc.replace(std::move(score));
         }
         return 1;

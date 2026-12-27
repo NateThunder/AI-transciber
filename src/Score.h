@@ -107,6 +107,7 @@ struct Track
     }
     Note *find(int id);
     void optimise(int from = 0, int to = maxTick, const FretCosts &costs = {});
+    bool midi2tab(int span);
     void arrangeTab(int span, const FretCosts &costs = {});
     bool operator==(const Track &) const = default;
 };
@@ -124,6 +125,7 @@ struct Bar
 
 struct Score
 {
+    bool sourceTab = false;
     QString title = "Untitled", audio;
     int bpm = 120, nextId = 1;
     QVector<Track> tracks{Track{}};

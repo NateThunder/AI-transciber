@@ -84,3 +84,13 @@ The last Release build passed the score and editor suites. Coverage includes the
 - [Open and Auto TAB routes](../src/gui/MainWindow.cpp) — `Workspace::open`, `Workspace::regenerateTab`
 - [Model integration and fallback](../src/gui/FretEngine.h) and [native scoring worker](../src/vulkan/fret.cpp)
 - [Score regression tests](../tests/score_check.cpp) and [editor regression tests](../tests/editor_check.cpp)
+
+## 2026-12-27 — MIDI2Tab engine and original TAB protection
+
+Import guitar MIDI or AI note events, or run Regenerate TAB. Previously MIDI used Track::optimise directly and regeneration could rewrite imported TAB because most GP notes were unlocked. The requested default is the playable-sequence approach from https://github.com/stephenmthomas/midi2tab/blob/main/index.html.
+
+Score.cpp and Score.h now score equal-tick attacks with span, highest fret, fret sum and centre movement weights 8, 2, 0.2 and 4. The bounded search retains up to 96 states per note, including sustained strings, and respects locks and the configured span. Unassignable pitches remain in the score. This differs from exhaustive chord enumeration and may miss a playable path. Studio.cpp, FretEngine.h and MainWindow.cpp default to MIDI2Tab and retain prior choices. Merge keeps its original repair path. Any imported TAB protects the entire file, including after saving. Older projects with assigned strings are conservatively protected. Reading the missing JSON key with operator[] initially defeated that check. Using value() fixed it.
+
+Release build-phrase passed score, editor and jazz. tests/score_check.cpp covers 64 then 69, locked overlap, zero span, impossible pitch and legacy project round trips. tests/editor_check.cpp verifies default selection and protected versus unprotected regeneration. The second-row click now accounts for chord label space. Browser MIDI routing changed in src/web/main.cpp but was not built or published. Real-song preference and the earlier reported phrase remain open.
+
+Follow-up on 2026-12-27 — Moved Track::midi2tab unchanged into src/midi2tab.cpp and registered it in the shared mt_score CMake target. Score.h retains the declaration. Release build-phrase passed score, editor and jazz after extraction.

@@ -365,10 +365,13 @@ int main(int argc, char **argv)
         }
         if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
             staff->grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW") + ".engraved.png");
-        int x = qRound(engine->x(0, 0) * .67);
-        QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(x, 60));
-        CHECK(doc->tick == 0 && doc->selection.size() == 1);
-        CHECK(doc->track().find(*doc->selection.begin())->pitch == 64);
+        if (argc == 1) // The opening E4 is specific to the built-in study.
+        {
+            int x = qRound(engine->x(0, 0) * .67);
+            QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(x, qRound((89 + 26) * .67)));
+            CHECK(doc->tick == 0 && doc->selection.size() == 1);
+            CHECK(doc->track().find(*doc->selection.begin())->pitch == 64);
+        }
         QAction *pageAction = nullptr;
         for (auto a : window.findChildren<QAction *>())
             if (a->text() == "Page layout")
@@ -403,7 +406,7 @@ int main(int argc, char **argv)
             CHECK(QTest::qWaitFor([&] { return engine->current() || !failures.isEmpty(); }, 30000));
             CHECK(engine->current());
             int zoomX = qRound(engine->x(0, 0) * 1.005);
-            QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(zoomX, 89));
+            QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(zoomX, qRound((89 + 26) * 1.005)));
             CHECK(doc->selection.size() == 1 && doc->pitch == 64);
             (*zoom)->setValue(normal);
             for (auto a : window.findChildren<QAction *>())
@@ -695,7 +698,7 @@ int main(int argc, char **argv)
     doc->change([&] { doc->score.appendBar(); });
     const int twoRows = staff->height();
     CHECK(twoRows > oneRow && twoRows < 2 * oneRow);
-    QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(106, oneRow + 116));
+    QTest::mouseClick(staff, Qt::LeftButton, Qt::NoModifier, QPoint(106, twoRows - qCeil((5 * 15 + 24) * .67)));
     CHECK(doc->tick == 16 * quarter && doc->tab && doc->string == 0);
     CHECK(trigger("Page layout") && staff->height() == oneRow);
     CHECK(trigger("Page layout") && staff->height() == twoRows);
@@ -972,6 +975,21 @@ int main(int argc, char **argv)
         CHECK(doc->score == parts);
         doc->undo(true);
         CHECK(doc->score.tracks.size() == 4);
+        doc->replace(prior);
+    }
+    {
+        auto engine = window.findChild<QComboBox *>("fretEngine");
+        CHECK(engine && engine->currentText() == "MIDI2Tab");
+        const auto prior = doc->score;
+        Score imported;
+        imported.nextId = 3;
+        imported.tracks[0].notes = {{1, 0, quarter, 64, 0}, {2, quarter, quarter, 69, 0}};
+        imported.sourceTab = true;
+        doc->replace(imported);
+        CHECK(trigger("Regenerate TAB") && doc->score == imported);
+        imported.sourceTab = false;
+        doc->replace(imported);
+        CHECK(trigger("Regenerate TAB") && doc->track().notes[0].string == 1);
         doc->replace(prior);
     }
     recentWindow.close();

@@ -503,13 +503,18 @@ class Workspace : public QObject
                 throw std::runtime_error(file.errorString().toStdString());
             Score incoming = Score::parse(native ? file.readAll() : convert("read", path));
             const auto suffix = QFileInfo(path).suffix().toLower();
-            if (!native && QStringList{"mid", "midi", "json", ""}.contains(suffix))
+            const bool midi = suffix == "mid" || suffix == "midi";
+            if (!native && !midi)
+                for (const auto &t : std::as_const(incoming.tracks))
+                    if (t.guitar && std::any_of(t.notes.cbegin(), t.notes.cend(), [](auto &n) { return n.string >= 0; }))
+                        incoming.sourceTab = true;
+            if (!native && !incoming.sourceTab && QStringList{"mid", "midi", "json", ""}.contains(suffix))
             {
                 for (auto &track : incoming.tracks)
                     quantise(track);
                 incoming.rebuild();
             }
-            if (!native)
+            if (!native && !incoming.sourceTab)
                 for (auto &t : incoming.tracks)
                 {
                     if (span >= 0 && t.guitar && suffix == "json" &&
@@ -533,7 +538,10 @@ class Workspace : public QObject
                             t.showTuning = current.showTuning;
                             t.flats = current.flats;
                         }
-                        t.optimise();
+                        if ((midi || suffix == "json") && fretMode->currentIndex() == 3 && !t.drums)
+                            t.midi2tab(editSpan->value());
+                        else
+                            t.optimise();
                     }
                 }
             d.replace(std::move(incoming), native ? path : QString{}, !native);
@@ -665,10 +673,12 @@ class Workspace : public QObject
         }
         layout->addWidget(list);
         layout->addWidget(tuning);
+        // Merge requires octave/omission repair to produce a fully assigned track.
+        const int mergeMode = fretMode->currentIndex() == 3 ? 2 : fretMode->currentIndex();
         auto info = new QLabel(QString("Overlapping notes of the same pitch can combine within 1/16 of a quarter note "
                                        "(15–60 ms). Each track contributes at most one attack per group.\n"
                                        "Fingering uses %1 with a maximum span of %2 frets.")
-                                   .arg(fretMode->currentText())
+                                   .arg(fretMode->itemText(mergeMode))
                                    .arg(editSpan->value()));
         info->setWordWrap(true);
         layout->addWidget(info);
@@ -731,7 +741,7 @@ class Workspace : public QObject
             plan = mergeParts(d.score, parts, tuning->currentData().toInt());
             const auto before = plan.guitar.notes;
             auto &target = plan.guitar;
-            const auto engine = fretEngine.arrange(target, editSpan->value(), fretMode->currentIndex(), &dialog);
+            const auto engine = fretEngine.arrange(target, editSpan->value(), mergeMode, &dialog);
             QHash<int, const Note *> after;
             for (const auto &n : std::as_const(target.notes))
                 after.insert(n.id, &n);
@@ -1095,7 +1105,10 @@ class Workspace : public QObject
         const auto &track = d.track();
         if (!track.guitar || track.drums)
             return d.report("Choose a fretted track to generate TAB.");
-        if (std::any_of(track.notes.begin(), track.notes.end(), [](auto &n) { return n.locked; }))
+        if (d.score.sourceTab)
+            return d.report("Original TAB preserved. Regeneration is disabled for this score.");
+        if (fretMode->currentIndex() != 3 &&
+            std::any_of(track.notes.begin(), track.notes.end(), [](auto &n) { return n.locked; }))
         {
             d.change([this] { d.track().optimise(); });
             return d.report("Locked fingerings preserved. Unlock them to apply the fret span.");
@@ -1815,7 +1828,7 @@ class Workspace : public QObject
         edit->addWidget(spanLabel, 2, 0);
         edit->addWidget(editSpan, 2, 1);
         fretMode->setObjectName("fretEngine");
-        fretMode->setToolTip("Fingering engine for Auto TAB and new TAB scores. Vulkan falls back to CPU.");
+        fretMode->setToolTip("MIDI2Tab preserves pitches and leaves unplayable notes unassigned. Original TAB is protected.");
         edit->addWidget(fretMode, 3, 0, 1, 2);
         auto composition = section("Composition");
         connect(button(composition, 0, 0, "Meter / repeats"), &QPushButton::clicked, this,

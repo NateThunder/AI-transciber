@@ -13,6 +13,32 @@ using namespace mt;
     } while (false)
 int main(int argc, char **argv)
 {
+    {
+        Track t;
+        t.notes = {{1, 0, quarter, 64}, {2, quarter, quarter, 69}};
+        CHECK(t.midi2tab(5));
+        // Using fret 5 twice costs less than moving from an open string to fret 5.
+        CHECK(t.notes[0].string == 1 && t.notes[1].string == 0);
+        t.notes = {{1, 0, quarter, 68}, {2, 120, 120, 74}};
+        t.notes[1].locked = true;
+        t.notes[1].string = 0;
+        CHECK(t.midi2tab(5));
+        CHECK(t.notes[0].string == 1 && t.notes[1].string == 0 && t.notes[1].locked);
+        t.notes = {{1, 0, quarter, 40}, {2, 0, quarter, 45}, {3, 0, quarter, 52},
+                   {4, 0, quarter, 57}, {5, 0, quarter, 61}, {6, 0, quarter, 64}, {7, 0, quarter, 99}};
+        CHECK(t.midi2tab(0));
+        CHECK(t.notes.size() == 7 && t.notes.last().pitch == 99 && t.notes.last().string == -1);
+        for (int i = 0; i < 6; ++i)
+            CHECK(t.notes[i].string == 5-i);
+        Score score;
+        score.tracks[0] = t;
+        score.nextId = 8;
+        CHECK(!Score::parse(score.json()).sourceTab);
+        auto old = QJsonDocument::fromJson(score.json()).object();
+        old.remove("sourceTab");
+        auto protectedScore = Score::parse(QJsonDocument(old).toJson());
+        CHECK(protectedScore.sourceTab && Score::parse(protectedScore.json()).sourceTab);
+    }
     // Optionally check a converted local score without committing the user's music.
     if (argc == 2)
     {

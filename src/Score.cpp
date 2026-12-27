@@ -762,6 +762,7 @@ QByteArray Score::json() const
         symbols.append(QJsonArray{it.key(), it.value()});
     return QJsonDocument(QJsonObject{{"mt", 1},
                                      {"title", title},
+                                     {"sourceTab", sourceTab},
                                      {"bpm", bpm},
                                      {"audio", audio},
                                      {"tracks", parts},
@@ -823,6 +824,7 @@ Score Score::parse(const QByteArray &bytes)
     };
     require(root["mt"].toInt() == 1);
     Score score;
+    score.sourceTab = root.value("sourceTab").toBool();
     score.title = root["title"].toString();
     score.audio = root["audio"].toString();
     score.bpm = root["bpm"].toInt();
@@ -888,6 +890,10 @@ Score Score::parse(const QByteArray &bytes)
             require(c.size() == 3);
             t.controls.append(Control{c[0].toInt(), c[1].toInt(), c[2].toInt()});
         }
+        // Older projects lack provenance. Preserve any existing TAB in those files.
+        if (!root.contains("sourceTab") && t.guitar &&
+            std::any_of(t.notes.cbegin(), t.notes.cend(), [](const Note &n) { return n.string >= 0; }))
+            score.sourceTab = true;
         score.tracks.append(t);
     }
     auto error = score.validate();

@@ -1,6 +1,7 @@
 """File exchange for the Qt editor. All internal positions use 480 ticks per quarter."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -198,10 +199,18 @@ def write_midi(data, path):
     midi.save(path)
 
 
+_GP_ROOT = r"[A-G][#b♯♭]?"
+_GP_CHORD = (_GP_ROOT + r"(?:maj|min|dim|aug|sus|add|alt|m|M|ø|°|Δ|\+|-)?"
+             r"(?:[0-9]|sus|add|alt|[#b♯♭][0-9]|\((?:maj|[#b♯♭])?[0-9]+\))*"
+             rf"(?:/{_GP_ROOT})?")
+_GP_LABEL = re.compile(rf"{_GP_CHORD}(?:\s+[-–]\s+{_GP_CHORD})*")
+
+
 def read_gp(path):
     import guitarpro
     song = guitarpro.parse(path)
     data = project(song.title or path.stem, song.tempo)
+    symbols = {}
     for header in song.measureHeaders:
         meter = header.timeSignature
         data["bars"].append([meter.numerator, meter.denominator.value, 0,
@@ -218,7 +227,10 @@ def read_gp(path):
                 for beat in stream.beats:
                     start = max(0, (beat.start-960)//2)
                     if beat.effect.chord and beat.effect.chord.name:
-                        data["chords"].append([start, beat.effect.chord.name])
+                        symbols[start] = beat.effect.chord.name
+                    elif beat.text and _GP_LABEL.fullmatch(beat.text.strip()):
+                        # Beat text is a fallback across all tracks and voices.
+                        symbols.setdefault(start, beat.text.strip())
                     for note in beat.notes:
                         s = note.string-1
                         pitch = note.value if t["drums"] else src.strings[s].value + note.value + src.offset
@@ -247,6 +259,7 @@ def read_gp(path):
                                  string=s if guitar else -1, locked=guitar and bool(harmonic),
                                  voice=voice, technique=technique)
                         prior[voice, s] = t["notes"][-1]
+    data["chords"] = [[tick, symbols[tick]] for tick in sorted(symbols)]
     return data
 
 

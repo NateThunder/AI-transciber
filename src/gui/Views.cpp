@@ -182,7 +182,7 @@ void Canvas::layoutStaff()
     }
     else
         engraving->reset();
-    topInset = 0;
+    topInset = d.score.chords.isEmpty() ? 0 : 26;
     if (v.showScore(d.track()))
         for (const auto &note : std::as_const(rhythm.notes))
         {
@@ -859,10 +859,10 @@ void Canvas::staff(QPainter &p, QRect area, int index)
     p.setPen(ink);
     for (auto it = d.score.chords.cbegin(); it != d.score.chords.cend(); ++it)
     {
-        if (engraved() || it.key() < start || it.key() >= end)
+        if (it.key() < start || it.key() >= end)
             continue;
         p.setFont(QFont("Segoe UI", 10));
-        p.drawText(xpos(it.key()) - 6, 34, it.value());
+        p.drawText(xpos(it.key()) - 6, 19 - topInset, it.value());
     }
     p.setPen(ink);
     barLine(xpos(end) - 18, false, end == d.score.end());

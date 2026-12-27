@@ -109,16 +109,7 @@ QByteArray engravingXml(const Score &score, const Track &track, const StaffRhyth
         };
         if (bar.begin)
             repeat("left", "forward");
-        for (auto chord = score.chords.lowerBound(from); chord != score.chords.end() && chord.key() < until; ++chord)
-        {
-            begin("direction");
-            xml.writeAttribute("placement", "above");
-            begin("direction-type");
-            xml.writeTextElement("words", chord.value());
-            end();
-            number("offset", chord.key() - from);
-            end();
-        }
+        // Canvas draws chords outside the cropped SVG, aligned to engraved beats.
         QMap<int, QVector<Note>> voices;
         while (index < rhythm.notes.size() && rhythm.notes[index].tick < until)
         {

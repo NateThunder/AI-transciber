@@ -20,3 +20,12 @@ with tempfile.TemporaryDirectory() as folder:
     assert [set(n["technique"].split("|")) for n in notes] == expected
     assert all(n["locked"] and n["string"] == 0 and n["pitch"] == 76 for n in notes)
     print("GP5 combined effects passed")
+
+    import guitarpro
+    song = guitarpro.parse(str(path))
+    beats = song.tracks[0].measures[0].voices[0].beats
+    beats[0].text = "C#7(b13)"
+    beats[1].text = "A Theme"
+    guitarpro.write(song, str(path))
+    assert exchange.read(path)["chords"] == [[0, "C#7(b13)"]]
+    print("GP5 beat text chord import passed")
