@@ -117,33 +117,96 @@ AgentPanel::AgentPanel(Document &document, QMainWindow *window)
     setObjectName("chatgptAgent");
     auto body = new QWidget(this);
     auto layout = new QVBoxLayout(body);
+    body->setObjectName("agentBody");
+    body->setAttribute(Qt::WA_StyledBackground);
+    body->setStyleSheet(R"(
+        #agentBody, #agentBody QLabel, #agentBody QTextEdit { background:#191a1b; color:#c9c9c9; }
+        #agentBody QTextEdit { border:none; font:11pt "Segoe UI"; padding:5px; }
+        #agentBody QPushButton { background:transparent; color:#bbb; }
+        #agentBody QPushButton:hover, #agentBody QPushButton:checked { background:#333; color:white; }
+        #agentBody QFrame#agentComposer { background:#222324; border:1px solid #373839; border-radius:20px; }
+        #agentComposer QStackedWidget, #agentComposer QTextEdit, #agentComposer QComboBox, #agentComposer QLineEdit {
+            background:transparent; border:none; padding:0; color:#ddd;
+        }
+        #agentComposer QPushButton { background:#257da2; color:white; border-radius:16px; padding:0; font:15pt "Segoe UI Symbol"; }
+        #agentComposer QPushButton:hover { background:#3193bd; }
+        #agentBody QLabel#agentThinking { color:#aaa; padding:4px; }
+    )");
+    setMinimumWidth(285);
+    auto header = new QHBoxLayout;
+    auto clear = new QPushButton("New chat");
+    auto settings = new QPushButton("Settings");
+    settings->setCheckable(true);
+    header->addWidget(clear);
+    header->addStretch();
+    header->addWidget(settings);
+    layout->addLayout(header);
+    auto options = new QWidget;
+    auto fields = new QVBoxLayout(options);
+    fields->setContentsMargins(0, 0, 0, 0);
+    key = new QLineEdit(qEnvironmentVariable("OPENAI_API_KEY"));
+    key->setEchoMode(QLineEdit::Password);
+    key->setPlaceholderText("OpenAI API key");
+    fields->addWidget(key);
+    auto refresh = new QPushButton("Refresh models");
+    fields->addWidget(refresh);
+    auto external = new QPushButton("Connect external ChatGPT / Codex");
+    fields->addWidget(external);
+    layout->addWidget(options);
+    options->hide();
+    connect(settings, &QPushButton::toggled, options, &QWidget::setVisible);
+    chat = new QTextEdit;
+    chat->setReadOnly(true);
+    chat->setPlaceholderText("Ask about your score.");
+    layout->addWidget(chat, 1);
+    auto thinking = new QLabel;
+    thinking->setObjectName("agentThinking");
+    thinking->hide();
+    layout->addWidget(thinking);
+    auto composer = new QFrame;
+    composer->setObjectName("agentComposer");
+    auto box = new QVBoxLayout(composer);
+    box->setContentsMargins(12, 10, 9, 8);
+    input = new QTextEdit;
+    input->setAcceptRichText(false);
+    input->setPlaceholderText("Message ChatGPT...");
+    input->setFixedHeight(64);
+    box->addWidget(input);
     auto row = new QHBoxLayout;
     model = new QComboBox;
     model->setEditable(true);
     model->addItems({"gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4"});
-    auto refresh = new QPushButton("Models");
     row->addWidget(model, 1);
-    row->addWidget(refresh);
-    layout->addLayout(row);
-    key = new QLineEdit(qEnvironmentVariable("OPENAI_API_KEY"));
-    key->setEchoMode(QLineEdit::Password);
-    key->setPlaceholderText("OpenAI API key");
-    layout->addWidget(key);
-    chat = new QTextEdit;
-    chat->setReadOnly(true);
-    layout->addWidget(chat, 1);
-    input = new QTextEdit;
-    input->setPlaceholderText("Ask about the score or request an edit...");
-    input->setMaximumHeight(100);
-    layout->addWidget(input);
-    send = new QPushButton("Send");
-    auto clear = new QPushButton("New chat");
-    auto buttons = new QHBoxLayout;
-    buttons->addWidget(send);
-    buttons->addWidget(clear);
-    layout->addLayout(buttons);
-    auto external = new QPushButton("Connect external ChatGPT / Codex");
-    layout->addWidget(external);
+    actions = new QStackedWidget;
+    actions->setObjectName("agentActions");
+    actions->setFixedSize(32, 32);
+    send = new QPushButton(QStringLiteral("\u2191"));
+    stop = new QPushButton(QStringLiteral("\u25A0"));
+    for (auto button : {send, stop})
+    {
+        button->setFixedSize(32, 32);
+        button->setAccessibleName(button == send ? "Send" : "Stop");
+        button->setToolTip(button->accessibleName());
+        actions->addWidget(button);
+    }
+    row->addWidget(actions);
+    box->addLayout(row);
+    layout->addWidget(composer);
+    auto dots = new QTimer(thinking);
+    connect(dots, &QTimer::timeout, thinking, [thinking] {
+        auto text = thinking->text();
+        thinking->setText(text.endsWith("...") ? "Thinking." : text + ".");
+    });
+    connect(actions, &QStackedWidget::currentChanged, this, [=, this](int index) {
+        send->setEnabled(index == 0);
+        clear->setEnabled(index == 0);
+        thinking->setVisible(index == 1);
+        thinking->setText("Thinking.");
+        if (index == 1)
+            dots->start(350);
+        else
+            dots->stop();
+    });
     setWidget(body);
     connect(send, &QPushButton::clicked, this, [this] { submit(); });
     connect(refresh, &QPushButton::clicked, this, [this] { refreshModels(); });
@@ -173,7 +236,12 @@ AgentPanel::AgentPanel(Document &document, QMainWindow *window)
 void AgentPanel::log(QString speaker, QString message)
 {
     chat->moveCursor(QTextCursor::End);
-    chat->insertPlainText(speaker + "\n" + message + "\n\n");
+    auto cursor = chat->textCursor();
+    QTextCharFormat label;
+    label.setFontWeight(QFont::DemiBold);
+    label.setForeground(QColor(speaker == "You" ? "#75bee4" : "#ededed"));
+    cursor.insertText(speaker + "\n", label);
+    cursor.insertText(message + "\n\n", QTextCharFormat());
     chat->moveCursor(QTextCursor::End);
 }
 
@@ -231,7 +299,7 @@ void AgentPanel::submit()
     const QString message = input->toPlainText().trimmed();
     if (message.isEmpty()) return;
     if (key->text().trimmed().isEmpty())
-        return log("MT", "Enter an OpenAI API key to use the built-in chat.");
+        return log("MT", "Enter an OpenAI API key in Settings to use the built-in chat.");
     auto snapshot = context();
     history.append(QJsonObject{{"role", "user"}, {"content", message}});
     auto messages = history;
@@ -245,10 +313,16 @@ void AgentPanel::submit()
     request.setTransferTimeout(300000);
     log("You", message);
     input->clear();
-    send->setEnabled(false);
+    actions->setCurrentWidget(stop);
     auto reply = network.post(request, compact(body));
+    connect(stop, &QPushButton::clicked, reply, &QNetworkReply::abort);
     connect(reply, &QNetworkReply::finished, this, [this, reply, snapshot] {
-        send->setEnabled(true);
+        actions->setCurrentWidget(send);
+        if (reply->error() == QNetworkReply::OperationCanceledError)
+        {
+            reply->deleteLater();
+            return log("MT", "Stopped.");
+        }
         auto response = QJsonDocument::fromJson(reply->readAll()).object();
         if (reply->error() != QNetworkReply::NoError)
             log("MT", response.value("error").toObject().value("message").toString(reply->errorString()));

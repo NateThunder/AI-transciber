@@ -25,10 +25,51 @@ bool editTuning(QWidget *parent, Track &track, Transport &transport, bool create
     auto type = new QComboBox;
     type->addItems({"Guitar", "Bass", "Melodic MIDI", "Drums"});
     type->setCurrentIndex(track.guitar ? int(track.bass) : track.drums ? 3 : 2);
-    auto program = spin(0, 127, track.program);
+    static constexpr const char *sounds[] = {
+        "Acoustic grand piano", "Bright acoustic piano", "Electric grand piano", "Honky-tonk piano",
+        "Electric piano 1", "Electric piano 2", "Harpsichord", "Clavinet",
+        "Celesta", "Glockenspiel", "Music box", "Vibraphone",
+        "Marimba", "Xylophone", "Tubular bells", "Dulcimer",
+        "Drawbar organ", "Percussive organ", "Rock organ", "Church organ",
+        "Reed organ", "Accordion", "Harmonica", "Tango accordion",
+        "Nylon-string guitar", "Steel-string guitar", "Jazz electric guitar", "Clean electric guitar",
+        "Muted electric guitar", "Overdriven guitar", "Distortion guitar", "Guitar harmonics",
+        "Acoustic bass", "Fingered electric bass", "Picked electric bass", "Fretless bass",
+        "Slap bass 1", "Slap bass 2", "Synth bass 1", "Synth bass 2",
+        "Violin", "Viola", "Cello", "Contrabass",
+        "Tremolo strings", "Pizzicato strings", "Orchestral harp", "Timpani",
+        "String ensemble 1", "String ensemble 2", "Synth strings 1", "Synth strings 2",
+        "Choir aahs", "Voice oohs", "Synth voice", "Orchestra hit",
+        "Trumpet", "Trombone", "Tuba", "Muted trumpet",
+        "French horn", "Brass section", "Synth brass 1", "Synth brass 2",
+        "Soprano sax", "Alto sax", "Tenor sax", "Baritone sax",
+        "Oboe", "English horn", "Bassoon", "Clarinet",
+        "Piccolo", "Flute", "Recorder", "Pan flute",
+        "Blown bottle", "Shakuhachi", "Whistle", "Ocarina",
+        "Square lead", "Sawtooth lead", "Calliope lead", "Chiff lead",
+        "Charang lead", "Voice lead", "Fifths lead", "Bass and lead",
+        "New age pad", "Warm pad", "Polysynth pad", "Choir pad",
+        "Bowed pad", "Metallic pad", "Halo pad", "Sweep pad",
+        "Rain FX", "Soundtrack FX", "Crystal FX", "Atmosphere FX",
+        "Brightness FX", "Goblins FX", "Echoes FX", "Sci-fi FX",
+        "Sitar", "Banjo", "Shamisen", "Koto",
+        "Kalimba", "Bagpipe", "Fiddle", "Shanai",
+        "Tinkle bell", "Agogo", "Steel drums", "Woodblock",
+        "Taiko drum", "Melodic tom", "Synth drum", "Reverse cymbal",
+        "Guitar fret noise", "Breath noise", "Seashore", "Bird tweet",
+        "Telephone ring", "Helicopter", "Applause", "Gunshot",
+    };
+    static_assert(std::size(sounds) == 128);
+    auto program = new QComboBox;
+    program->setObjectName("midiProgram");
+    program->setMaxVisibleItems(16);
+    for (auto sound : sounds)
+        program->addItem(QString("%1 (%2)").arg(sound).arg(program->count()));
+    program->setCurrentIndex(qBound(0, track.program, 127));
+    program->setToolTip("Playback sound (MIDI program 0-127)");
     field(0, 0, "Track", name);
     field(0, 2, "Instrument", type);
-    field(0, 4, "MIDI program", program);
+    field(0, 4, "Sound", program);
 
     auto panel = new QWidget;
     layout->addWidget(panel);
@@ -85,7 +126,7 @@ bool editTuning(QWidget *parent, Track &track, Transport &transport, bool create
     auto collect = [&] {
         Track result = track;
         result.name = name->text();
-        result.program = program->value();
+        result.program = program->currentIndex();
         result.guitar = type->currentIndex() < 2;
         result.bass = type->currentIndex() == 1;
         result.drums = type->currentIndex() == 3;
@@ -203,7 +244,7 @@ bool editTuning(QWidget *parent, Track &track, Transport &transport, bool create
     QObject::connect(type, &QComboBox::currentIndexChanged, &dialog, [&](int index) {
         if (index < 2)
         {
-            program->setValue(index ? 33 : 24);
+            program->setCurrentIndex(index ? 33 : 24);
             populate();
             library->setCurrentIndex(1);
             apply(1);

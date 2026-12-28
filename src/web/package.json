@@ -1,5 +1,10 @@
 {
   "dependencies": {
-    "@tonejs/midi": "^2.0.28"
+    "@coderline/alphatab": "^1.10.0",
+    "@tonejs/midi": "^2.0.28",
+    "spessasynth_lib": "^4.4.13"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

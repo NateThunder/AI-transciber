@@ -57,17 +57,15 @@ body.busy header,body.busy nav { pointer-events:none; opacity:.45 }
  footer { font-size:12px }
 }
 </style>
+<link rel="stylesheet" href="workspace.css">
 </head>
 <body class="busy">
 <header>
 <a href="../"><img src="../mt.ico" alt="" width="27" height="27">MT Application</a>
-<span id="title"></span>
-<button id="study">Guitar study</button>
-<button id="open">Open .mt</button>
-<button id="import">Import MIDI</button>
-<input id="file" type="file" accept=".mid,.midi,.mt" hidden>
-<button id="save">Save .mt</button>
-<button id="export">Export MIDI</button>
+<div id="menus"></div>
+<span id="title"></span><span id="saved"></span>
+<input id="file" type="file" hidden>
+<button id="save" title="Save project (Ctrl+S)">Save</button>
 </header>
 <nav>
 <button id="toolsToggle" aria-controls="tools" aria-expanded="true">Editing tools</button>
@@ -79,14 +77,15 @@ body.busy header,body.busy nav { pointer-events:none; opacity:.45 }
 <option value="120" selected>1/16</option><option value="60">1/32</option>
 <option value="30">1/64</option><option value="160">1/8 triplet</option><option value="80">1/16 triplet</option>
 </select>
+<button id="loop" aria-pressed="false" title="Loop selection or whole score">Loop</button>
 <button id="play">▶ Play</button>
 <button id="metronome" aria-pressed="false" title="Toggle metronome click">Metronome</button>
-<span id="tempo"></span>
+<button id="tempo"></button>
 <button id="undo">Undo</button>
 <button id="redo">Redo</button>
 <button id="delete">Delete</button>
 <button id="bar">+ Bar</button>
-<button id="studioToggle" aria-controls="studio" aria-expanded="true">AI Studio</button>
+<button id="studioToggle" aria-controls="studio" aria-expanded="true">Mixer</button>
 </nav>
 <main>
 <aside id="tools" aria-label="Editing tools">
@@ -99,6 +98,8 @@ body.busy header,body.busy nav { pointer-events:none; opacity:.45 }
 <section>
 <h3>Note duration</h3>
 <div id="duration" class="grid"></div>
+<div class="pair"><select id="voice" aria-label="Voice"></select><select id="tuplet" aria-label="Tuplet"></select></div>
+<div class="pair"><button id="rest">Rest</button><button id="dot">Dotted</button></div>
 </section>
 <section>
 <h3>Dynamics</h3>
@@ -111,17 +112,32 @@ body.busy header,body.busy nav { pointer-events:none; opacity:.45 }
 </section>
 </aside>
 <div id="screen"></div>
-<aside id="studio" aria-label="AI Studio">
-<h2>AI Studio <button aria-label="Close AI Studio">×</button></h2>
-<section><h3>AI Chat</h3><p>Ask about your score or request edits to selected notes.</p><small>Coming soon</small></section>
-<section><h3>Audio transcription</h3><p>Turn a recording into editable notation, guitar TAB and MIDI.</p><small>Coming soon</small></section>
+<aside id="studio" aria-label="Mixer">
+<h2>Mixer <button aria-label="Close mixer">×</button></h2>
+<div id="mixer"></div>
+<section><button id="addTrack">+ Track</button> <button id="instrument">Instrument</button></section>
+<section><h3>Performance</h3>
+<label>Speed <output id="speedValue">100%</output><input type="range" id="speed" min="25" max="200" step="5" value="100"></label>
+<label><input id="written" type="checkbox"> Written timing</label>
+<input type="file" id="audioFile" accept="audio/*" hidden>
+<label><input id="original" type="checkbox" disabled> Original audio</label>
+<p id="sound">GeneralUser GS · 128 instruments</p></section>
+<section><h3>Piano roll</h3><label>Controller lane<select id="lane"></select></label>
+<label><input type="checkbox" id="free"> Free timing</label></section>
 </aside>
 </main>
+<dialog id="dialog"><form id="fields"><h2></h2><div id="inputs"></div><p id="problem" role="alert"></p>
+<div class="actions"><button type="button" id="cancel">Cancel</button><button id="apply">Apply</button></div></form></dialog>
 <div id="loading" role="status">Loading the Qt editor…</div>
 <footer id="status" aria-live="polite"></footer>
 <script src="Midi.js"></script>
 <script src="editor.js"></script>
 <script src="qtloader.js"></script>
 <script src="demo.js"></script>
+<script src="legacy-gp.js"></script>
+<script src="formats.js"></script>
+<script src="storage.js"></script>
+<script src="playback.js"></script>
+<script src="workspace.js"></script>
 </body>
 </html>

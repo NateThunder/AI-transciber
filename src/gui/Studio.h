@@ -40,10 +40,10 @@ class Studio : public QDockWidget
     QWidget *form = new QWidget;
     QLineEdit *source = new QLineEdit, *destination = new QLineEdit;
     QCheckBox *lead = new QCheckBox("Lead sheet"), *band = new QCheckBox("Full band"),
-              *tab = new QCheckBox("Guitar / bass TAB"), *guitar = new QCheckBox("Guitar score · TabSampler"),
+              *combined = new QCheckBox("Guitar / bass TAB"),
               *preview = new QCheckBox("First 30 seconds"), *rhythm = new QCheckBox("Rhythm guitar only"),
               *techniques = new QCheckBox("Infer techniques"), *clean = new QCheckBox("Hide review markers");
-    QComboBox *tuning = new QComboBox, *results = new QComboBox;
+    QComboBox *recording = new QComboBox, *tuning = new QComboBox, *results = new QComboBox;
     QMap<QString, QComboBox *> choices;
     QSpinBox *tempo = new QSpinBox, *capo = new QSpinBox, *frets = new QSpinBox;
     QPushButton *start = new QPushButton("Create score"), *cancel = new QPushButton("Cancel"),
@@ -58,6 +58,7 @@ class Studio : public QDockWidget
     void readOutput(bool flush = false);
     void finish(int code);
     void setBusy(bool value);
+    int selectedSpan() const;
     void showResults();
     void locate();
 };

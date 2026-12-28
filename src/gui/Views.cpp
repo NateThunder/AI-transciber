@@ -466,7 +466,7 @@ QString Canvas::label(const Note &n) const
     QString letter = pitchName(d.track().tuning[n.string], d.track().flats).remove(QRegularExpression("-?[0-9]+$"));
     if (n.string == 0)
         letter = letter.toLower();
-    QString fret = QString::number(d.track().fret(n.pitch, n.string));
+    QString fret = QString::number(d.track().tabFret(n));
     if (v.labels == 1)
         return letter + fret;
     if (v.labels == 2)
@@ -1002,7 +1002,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
         {
             int ty = tabTop(index) + n.string * v.tabSpacing;
             p.setFont(number);
-            const int stopped = d.track().fret(n.pitch, n.string);
+            const int stopped = d.track().tabFret(n);
             auto fret = QString::number(stopped);
             QString touch;
             if (n.hasEffect("Dead note"))
@@ -1011,7 +1011,7 @@ void Canvas::staff(QPainter &p, QRect area, int index)
                 fret = "(" + fret + ")";
             // The octave artificial harmonic is touched twelve frets above the stopped note.
             if (n.hasEffect("Artificial harmonic"))
-                touch = QString("<%1>").arg(stopped + 12);
+                touch = QString("<%1>").arg(n.harmonic ? n.harmonic->touchFret : stopped + 12);
             else if (n.technique.contains("harmonic", Qt::CaseInsensitive))
                 fret = "<" + fret + ">";
             int half = p.fontMetrics().horizontalAdvance(fret) / 2 + 3;
@@ -1151,6 +1151,7 @@ void Canvas::lane(QPainter &p)
 void Canvas::neck(QPainter &p)
 {
     auto &t = d.track();
+    const auto *selected = d.selection.size() == 1 ? t.find(*d.selection.begin()) : nullptr;
     double spacing = width() / double(t.high + 2);
     p.setFont(QFont("Segoe UI", 9));
     for (int f = 0; f <= t.high; ++f)
@@ -1166,8 +1167,9 @@ void Canvas::neck(QPainter &p)
         p.setPen(QColor(v.light ? "#445161" : "#b7bab9"));
         text(p, 16, y, pitchName(t.openPitch(s), t.flats));
         p.drawLine(34, y, width() - 4, y);
-        int f = t.fret(d.pitch, s);
-        if (!t.fits(d.pitch, s))
+        const bool action = selected && selected->harmonic && selected->string == s;
+        int f = action ? t.tabFret(*selected) : t.fret(d.pitch, s);
+        if (!action && !t.fits(d.pitch, s))
             continue;
         int x = qRound((f + 1.3) * spacing);
         p.setBrush(s == d.string ? accent : noteBlue);
@@ -1525,7 +1527,7 @@ void Canvas::mouseMoveEvent(QMouseEvent *e)
         return;
     }
     QString details =
-        n->string >= 0 ? QString("String %1   Fret %2").arg(n->string + 1).arg(d.track().fret(n->pitch, n->string))
+        n->string >= 0 ? QString("String %1   Fret %2").arg(n->string + 1).arg(d.track().tabFret(*n))
         : d.track().guitar ? "No available string"
                            : "MIDI";
     setToolTip(details + QString("\n%1   Velocity %2   Duration %3 ticks\nOffset %4 ticks   Voice %5")

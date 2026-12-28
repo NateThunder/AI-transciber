@@ -161,6 +161,48 @@ def measures(data):
         clock = end
 
 
+# Node fret -> semitones above the open string, not above the node.
+NATURAL = {3: 31, 4: 28, 5: 24, 7: 19, 9: 28, 12: 12, 16: 28, 19: 19, 24: 24}
+
+
+def tab_fret(n, tuning, capo):
+    action = n.get("harmonic")
+    if action:
+        return action["touchFret"] if action["kind"] == "natural" else action["baseFret"]
+    return n["pitch"] - tuning[n["string"]] - capo
+
+
+def sounding_pitch(n, track):
+    # Text-only MT projects store the stopped/node pitch. Match Track::playbackPitch.
+    if n.get("harmonic") or "harmonic" not in n.get("technique", "").lower():
+        return n["pitch"]
+    s = n.get("string", -1)
+    if s >= 0 and "Natural harmonic" in n["technique"]:
+        base = export_tuning(track)[s] + track["capo"]
+        node = n["pitch"] - base
+        if node in NATURAL:
+            return min(127, base + NATURAL[node])
+    return min(127, n["pitch"] + 12)
+
+
+def midi_attacks(track):
+    attacks, pending = [], {}
+    for n in sorted(track["notes"], key=lambda n: n["tick"]):
+        start = n["tick"] + n["offset"]
+        end = start + n["length"] + n["gate"]
+        pitch = sounding_pitch(n, track)
+        key = (n.get("voice", 1), n.get("string", -1), pitch)
+        head = pending.pop((key, n["tick"]), None)
+        if head is None:
+            head = [start, end, pitch, n["velocity"]]
+            attacks.append(head)
+        else:
+            head[1] = max(head[0]+1, end)
+        if n.get("tie"):
+            pending[key, n["tick"] + n["length"]] = head
+    return attacks
+
+
 def write_midi(data, path):
     import mido
     midi = mido.MidiFile(ticks_per_beat=PPQ)
@@ -183,11 +225,9 @@ def write_midi(data, path):
         dest = midi.add_track(track["name"].encode("latin1", "replace").decode("latin1"))
         dest.append(mido.Message("program_change", channel=channel, program=track["program"]))
         events = []
-        for n in track["notes"]:
-            start = n["tick"] + n["offset"]
-            end = start + n["length"] + n["gate"]
-            events.append((start, 2, mido.Message("note_on", channel=channel, note=n["pitch"], velocity=n["velocity"])))
-            events.append((end, 0, mido.Message("note_off", channel=channel, note=n["pitch"])))
+        for start, end, pitch, velocity in midi_attacks(track):
+            events.append((start, 2, mido.Message("note_on", channel=channel, note=pitch, velocity=velocity)))
+            events.append((end, 0, mido.Message("note_off", channel=channel, note=pitch)))
         for tick, number, value in track["controls"]:
             msg = (mido.Message("pitchwheel", channel=channel, pitch=value) if number < 0 else
                    mido.Message("control_change", channel=channel, control=number, value=value))
@@ -211,6 +251,7 @@ def read_gp(path):
     song = guitarpro.parse(path)
     data = project(song.title or path.stem, song.tempo)
     symbols = {}
+    unresolved = 0
     for header in song.measureHeaders:
         meter = header.timeSignature
         data["bars"].append([meter.numerator, meter.denominator.value, 0,
@@ -222,10 +263,25 @@ def read_gp(path):
             t.update(tuning=[s.value for s in src.strings], capo=src.offset, high=min(36, max(24, src.fretCount)))
         data["tracks"].append(t)
         prior = {}
+        # GP5 can omit a held string on intervening beats of a moving voice.
+        # Never bridge across a rest or another voice taking that string.
+        uses = defaultdict(list)
+        if guitar:
+            for measure in src.measures:
+                for stream in measure.voices:
+                    for beat in stream.beats:
+                        for note in beat.notes:
+                            uses[note.string-1].append((beat.start-960)//2)
+            for starts in uses.values():
+                starts.sort()
+        last_rest = defaultdict(lambda: -1)
+        frets = {}
         for m in src.measures:
             for voice, stream in enumerate(m.voices, 1):
                 for beat in stream.beats:
                     start = max(0, (beat.start-960)//2)
+                    if beat.status.name == "rest":
+                        last_rest[voice] = start
                     if beat.effect.chord and beat.effect.chord.name:
                         symbols[start] = beat.effect.chord.name
                     elif beat.text and _GP_LABEL.fullmatch(beat.text.strip()):
@@ -234,8 +290,18 @@ def read_gp(path):
                     for note in beat.notes:
                         s = note.string-1
                         pitch = note.value if t["drums"] else src.strings[s].value + note.value + src.offset
-                        if note.type.name == "tie" and (voice, s) in prior:
-                            prev = prior[voice, s]
+                        prev = prior.get((voice, s)) if note.type.name == "tie" else None
+                        if prev and prev["tick"] + prev["length"] != start:
+                            starts = uses[s]
+                            left = bisect_right(starts, prev["tick"])
+                            if (guitar and prev["tick"] + prev["length"] < start
+                                    and last_rest[voice] < prev["tick"] and frets[voice, s] == note.value
+                                    and "Dead note" not in prev["technique"]
+                                    and left < len(starts) and starts[left] == start):
+                                prev["length"] = start - prev["tick"]
+                            else:
+                                prev = None
+                        if prev:
                             pitch = prev["pitch"]
                             prev["tie"] = True
                         effects = note.effect
@@ -255,11 +321,36 @@ def read_gp(path):
                                  (effects.grace, "Grace note"), (effects.tremoloPicking, "Tremolo picking"),
                                  (beat_fx.fadeIn, "Fade in"), (beat_fx.tremoloBar, "Tremolo bar"), (slap, slap)]
                         technique = "|".join(name for present, name in names if present)
+                        action = None
+                        if prev:
+                            action = prev.get("harmonic")
+                            technique = prev["technique"]
+                        elif guitar and harmonic:
+                            fx = effects.harmonic
+                            if fx.type == 1 and note.value in NATURAL:
+                                action = dict(kind="natural", baseFret=0, touchFret=note.value)
+                                pitch += NATURAL[note.value] - note.value
+                            elif (fx.type == 2 and fx.octave == guitarpro.Octave.ottava
+                                  and fx.pitch is not None and fx.pitch.value % 12 == pitch % 12):
+                                action = dict(kind="artificialOctave", baseFret=note.value, touchFret=note.value+12)
+                                pitch += 12
+                            elif fx.type in (1, 3, 4, 5):
+                                # Preserve legacy effect and TAB when GP gives no exact sounding pitch.
+                                unresolved += 1
+                            else:
+                                raise ValueError(f"Unsupported {harmonic} at tick {start}, string {s+1}, "
+                                                 f"fret {note.value}. Cannot infer sounding pitch.")
                         add_note(t, pitch, start, start+beat.duration.time//2, note.velocity,
-                                 string=s if guitar else -1, locked=guitar and bool(harmonic),
+                                 string=s if guitar else -1, locked=bool(prev["locked"] if prev else guitar and harmonic), tie=False,
                                  voice=voice, technique=technique)
+                        if action:
+                            t["notes"][-1]["harmonic"] = action
                         prior[voice, s] = t["notes"][-1]
+                        frets[voice, s] = note.value
     data["chords"] = [[tick, symbols[tick]] for tick in sorted(symbols)]
+    if unresolved:
+        print(f"GP warning: {unresolved} harmonic(s) have no supported exact pitch. "
+              "Their original fret and technique are retained with estimated octave playback.", file=sys.stderr)
     return data
 
 
@@ -313,8 +404,8 @@ def write_gp(data, path):
                         stream.beats.append(beat)
                         for n in sounding:
                             s = n["string"]
-                            fret = n["pitch"]-tuning[s]-track["capo"]
-                            tied = n["tick"] < a or any(prev["tie"] and prev["string"] == s and
+                            fret = tab_fret(n, tuning, track["capo"])
+                            tied = n["tick"] < a or any(prev.get("tie") and prev["voice"] == n["voice"] and prev["string"] == s and
                                 prev["tick"]+prev["length"] == a and prev["pitch"] == n["pitch"] for prev in track["notes"])
                             note = g.Note(beat, value=fret, velocity=n["velocity"], string=s+1,
                                           type=g.NoteType.tie if tied else g.NoteType.normal)
@@ -522,7 +613,7 @@ def write_xml(data, path):
                 if n["string"] >= 0:
                     technical = tag(tag(note, "notations"), "technical")
                     tag(technical, "string", n["string"]+1)
-                    tag(technical, "fret", n["pitch"]-tuning[n["string"]]-t["capo"])
+                    tag(technical, "fret", tab_fret(n, tuning, t["capo"]))
                 cursor, previous = b, (a, b, n["voice"])
             if cursor < end:
                 rest = tag(measure, "note")
@@ -605,6 +696,8 @@ def read_v1(path):
                 if request.get("tab_input") in ("solo-guitar", "solo-bass") and (job/"band-notes.json").is_file():
                     solo = request["tab_input"]
                     choices.insert(0, job/"band-notes.json")
+        if folder == job and (path.name != "request.json" or "voice" in (request.get("outputs") or [])):
+            choices.insert(0, job/"guitar-evidence.v1.json")
         path = next((p for p in choices if p.is_file()), None)
         if path == melody:
             return read_midi(path)
@@ -624,7 +717,21 @@ def read_v1(path):
         position = beat_clock(data, transcription/"notation", request.get("tempo"))
         if position is None:
             position = v1_clock(data, timing.get("measures", []))
-        if solo and isinstance(payload, list):
+        if isinstance(payload, dict) and payload.get("type") == "guitar-evidence":
+            if payload.get("schemaVersion") != 1 or payload.get("clock") != "source seconds":
+                raise ValueError("Unsupported guitar evidence format.")
+            instrument = payload["tuning"]
+            pilot = payload.get("calibration", {}).get("profile") == "solo-pilot-b"
+            name = "Voice to guitar" if payload.get("voiceToGuitar") else "Combined solo guitar"
+            track = part("Calibrated solo guitar (pilot)" if pilot else name)
+            track.update(tuning=list(reversed(instrument["open_pitches"])), capo=instrument.get("capo", 0),
+                         high=instrument.get("n_frets", 24))
+            # Assigning even one string here would misclassify these estimates as protected source TAB.
+            for note in payload["notes"]:
+                add_note(track, note["pitch"], position(note["onset"]), position(note["offset"]),
+                         note["velocity"], string=-1)
+            data["tracks"] = [track]
+        elif solo and isinstance(payload, list):
             bass = solo == "solo-bass"
             track = part("Bass" if bass else "Guitar", 33 if bass else 24)
             if bass:
@@ -934,8 +1041,13 @@ def run_transcription(backend, args, extra, notation):
         backend.event("Preparing MIDI", 2, summary=f"Results: {job}")
         (job/"request.json").write_text(json.dumps(vars(args), default=str), encoding="utf8")
         backend.prepare_notation(args.source, job, args)
-    if "band" in args.outputs and not (job/"band-notes.json").exists():
+    voice = "voice" in args.outputs
+    combined = voice or "combined" in args.outputs
+    if (combined or "band" in args.outputs) and not (job/"band-notes.json").exists():
         backend.transcribe_band(args.source, job, args.seconds, args.tab_quality, None)
+    if combined:
+        from guitar_evidence import combine_job
+        combine_job(backend, args.source, job, args.seconds, args.tab_quality, voice_to_guitar=voice)
     backend.event("Performance ready", 100)
 
 

@@ -68,15 +68,13 @@ class FretEngine
         else
             start(mode == 1);
     }
-    QString arrange(Track &track, int span, int mode, QWidget *parent)
+    QString arrange(Track &track, int span, int mode, QWidget *parent, const Score *score = nullptr)
     {
         if (mode == 3)
         {
-            if (!track.midi2tab(span))
-                return "MIDI2Tab ? incompatible locks, fingering unchanged";
-            const auto missing = std::count_if(track.notes.cbegin(), track.notes.cend(),
-                                               [](const Note &n) { return n.string < 0; });
-            return QString("MIDI2Tab ? %1 unassigned notes").arg(missing);
+            QString issue;
+            track.midi2tab(span, score, &issue);
+            return issue.isEmpty() ? QStringLiteral("MIDI2Tab · all notes assigned") : issue;
         }
         auto fallback = [&](QString reason) {
             track.arrangeTab(span);

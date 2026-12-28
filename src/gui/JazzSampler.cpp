@@ -235,6 +235,7 @@ void JazzSampler::stop()
     if (sink)
         sink->reset();
     sink.reset();
+    clickVoice = {};
     voices = {};
     channels = {};
 }
@@ -274,6 +275,12 @@ void JazzSampler::message(int midi, int id, int sample)
     }
 }
 
+void JazzSampler::click(bool accented)
+{
+    QMutexLocker lock(&mutex);
+    clickVoice = {0, accented};
+}
+
 void JazzSampler::mix(QSpan<float> stereo)
 {
     std::fill(stereo.begin(), stereo.end(), 0.f);
@@ -301,6 +308,7 @@ void JazzSampler::mix(QSpan<float> stereo)
             voice.position += voice.step * channel.bend;
         }
     }
+    clickVoice.mix(stereo, rate);
     mutex.unlock();
     for (auto &f : stereo)
         f = std::clamp(f, -1.f, 1.f);

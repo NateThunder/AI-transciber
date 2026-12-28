@@ -29,10 +29,6 @@ Transport::Transport(Document &doc, Display &display) : d(doc), v(display)
                 QTimer::singleShot(0, this, [this] { if (!playing() && loop && original) toggle(); });
         }
     });
-    beatClick.setSource(QUrl("qrc:/click.wav"));
-    accentClick.setSource(QUrl("qrc:/click-accent.wav"));
-    beatClick.setVolume(0.45);
-    accentClick.setVolume(0.65);
     timer.setTimerType(Qt::PreciseTimer);
     timer.setInterval(5);
     preview.setSingleShot(true);
@@ -115,8 +111,7 @@ void Transport::silence()
 void Transport::stop()
 {
     waitingForBank = false;
-    beatClick.stop();
-    accentClick.stop();
+    metronome.stop();
     timer.stop();
     preview.stop();
     player.stop();
@@ -198,17 +193,7 @@ void Transport::toggle()
     if (spans.isEmpty())
         return;
     cursor = section = 0;
-    clicks.clear();
-    clickCursor = 0;
-    for (const auto &span : spans)
-    {
-        const int bar = d.score.barAt(span.first);
-        const int start = d.score.boundaries[bar];
-        const int beat = quarter * 4 / d.score.bars[bar].unit;
-        for (int tick = start; tick < span.last; tick += beat)
-            if (tick >= span.first)
-                clicks.append({span.ms + (tick - span.first) * 60000. / (quarter * span.bpm), tick == start});
-    }
+    metronome.prepare(d.score, spans);
     renderDuration = 0;
     if (original && d.track().arrangement)
     {
@@ -470,12 +455,8 @@ void Transport::advance()
             return;
         ms = qMax<qint64>(0, qRound64(player.position() * renderDuration / player.duration() - renderOffset));
     }
-    while (clickCursor < clicks.size() && clicks[clickCursor].first <= ms)
-    {
-        const auto click = clicks[clickCursor++];
-        if (metronome && ms - click.first < 100)
-            (click.second ? accentClick : beatClick).play();
-    }
+    if (int message = metronome.advance(ms, original, sampling ? &jazz : nullptr))
+        send(message);
     while (section < spans.size() && ms >= spans[section].until)
         ++section;
     if (section >= spans.size())

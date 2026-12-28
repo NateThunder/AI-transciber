@@ -155,8 +155,27 @@ QWidget *Studio::transcriber()
     });
     heading("Create");
     lead->setChecked(true);
-    for (auto box : {lead, band, tab, guitar})
+    combined->setObjectName("combinedGuitar");
+    combined->setToolTip("Create editable TAB. Choose the recording type after selecting this option.");
+    for (auto box : {lead, band, combined})
         controls->addWidget(box);
+    recording->setObjectName("guitarRecording");
+    recording->addItem("Solo guitar", "combined");
+    recording->addItem("Voice to guitar", "voice");
+    recording->setItemData(recording->findData("voice"),
+                           "Map pitched speech or singing to guitar TAB. Accompanying instruments can also appear.",
+                           Qt::ToolTipRole);
+    recording->addItem("Guitar in a mix", "guitar");
+    recording->addItem("Bass", "bass");
+    recording->addItem("Custom TAB", "tab");
+    recording->setAccessibleName("Recording type");
+    controls->addWidget(recording);
+    recording->hide();
+    connect(combined, &QCheckBox::toggled, recording, &QWidget::setVisible);
+    auto more = new QCheckBox("More settings");
+    more->setObjectName("guitarMore");
+    controls->addWidget(more);
+    more->hide();
     auto options = [&](QString title, QCheckBox *enabled = nullptr) {
         auto group = new QGroupBox(title);
         controls->addWidget(group);
@@ -180,11 +199,11 @@ QWidget *Studio::transcriber()
         choices[key] = box;
         return box;
     };
-    auto g = options("TabSampler", guitar);
+    auto g = options("Guitar export");
     choose(g, "Recording", "recording-type", {"Full song", "Isolated guitar"}, {"full", "isolated"});
     choose(g, "Format", "guitar-format", {"Both", "Guitar Pro 5", "MuseScore"}, {"both", "gp5", "mscz"});
     g->addRow(rhythm);
-    auto t = options("TAB settings", tab);
+    auto t = options("TAB settings");
     auto input = choose(t, "Input", "tab-input", {"Solo guitar", "Solo bass", "Full mix"},
                         {"solo-guitar", "solo-bass", "mixed"});
     auto target = choose(t, "Instrument", "tab-instrument", {"guitar", "bass"});
@@ -233,6 +252,28 @@ QWidget *Studio::transcriber()
     choose(t, "Quality", "tab-quality", {"balanced", "quick", "high"});
     t->addRow(techniques);
     t->addRow(clean);
+    auto refreshGuitar = [this, more, g, t] {
+        const auto mode = recording->currentData().toString();
+        const bool enabled = combined->isChecked();
+        more->setVisible(enabled && mode != "combined" && mode != "voice");
+        const bool details = enabled && more->isChecked();
+        g->parentWidget()->setVisible(details && mode == "guitar");
+        t->parentWidget()->setVisible(details && (mode == "bass" || mode == "tab"));
+    };
+    connect(recording, &QComboBox::currentIndexChanged, this, [=, this] {
+        const auto mode = recording->currentData().toString();
+        more->setChecked(mode == "tab");
+        if (mode == "tab" || mode == "bass")
+        {
+            const int instrument = mode == "bass" ? 1 : 0;
+            input->setCurrentIndex(instrument);
+            target->setCurrentIndex(instrument);
+        }
+        refreshGuitar();
+    });
+    connect(combined, &QCheckBox::toggled, this, refreshGuitar);
+    connect(more, &QCheckBox::toggled, this, refreshGuitar);
+    refreshGuitar();
     controls->addWidget(preview);
     auto advanced = new QCheckBox("Score settings");
     controls->addWidget(advanced);
@@ -284,7 +325,7 @@ QWidget *Studio::transcriber()
     layout->addWidget(log);
     connect(details, &QCheckBox::toggled, log, &QWidget::setVisible);
     setBusy(false);
-    connect(open, &QPushButton::clicked, this, [this] { emit openScore(results->currentData().toString(), resultSpan); });
+    connect(open, &QPushButton::clicked, this, [this] { emit openScore(results->currentData().toString(), selectedSpan()); });
     connect(folder, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(job)); });
     connect(start, &QPushButton::clicked, this, &Studio::run);
     connect(cancel, &QPushButton::clicked, this, [this] {
@@ -375,8 +416,11 @@ void Studio::run()
     if (!QFileInfo::exists(bandPython(root)) ||
         !QFileInfo::exists(root + "/LocalScore/backend.py"))
         return status->setText("Locate the SheetSage2 installation first.");
-    if (!youtube && QFileInfo(path).isDir() && (band->isChecked() || guitar->isChecked()))
-        return status->setText("Full band and TabSampler need an audio recording.");
+    const auto mode = combined->isChecked() ? recording->currentData().toString() : QString();
+    const bool customTab = mode == "tab" || mode == "bass";
+    const bool combinedTab = mode == "combined" || mode == "voice";
+    if (!youtube && QFileInfo(path).isDir() && (band->isChecked() || mode == "guitar" || combinedTab))
+        return status->setText("Choose an audio recording, or use Custom TAB for a notation folder.");
     if (tempo->value() && tempo->value() < 20)
         return status->setText("Use 20–400 BPM or Auto.");
     QStringList outputs;
@@ -384,10 +428,8 @@ void Studio::run()
         outputs << "lead";
     if (band->isChecked())
         outputs << "band";
-    if (tab->isChecked())
-        outputs << "tab";
-    if (guitar->isChecked())
-        outputs << "guitar";
+    if (!mode.isEmpty())
+        outputs << (customTab ? QStringLiteral("tab") : mode);
     if (outputs.isEmpty())
         return status->setText("Select at least one output.");
     QString dest = destination->text().trimmed();
@@ -395,18 +437,18 @@ void Studio::run()
         return status->setText("Choose a writable results folder.");
     settings.setValue("sheetDestination", dest);
     arguments = {"-u", root + "/LocalScore/backend.py", "--source", path, "--destination", dest, "--outputs"};
-    if (lead->isChecked() || band->isChecked() ||
+    if (combinedTab || lead->isChecked() || band->isChecked() ||
         QFileInfo::exists(QCoreApplication::applicationDirPath() + "/mt-transcribe.exe"))
     {
         arguments.insert(1, QCoreApplication::applicationDirPath() + "/exchange.py");
         arguments.insert(2, "transcribe");
     }
     arguments += outputs;
-    resultSpan = tab->isChecked() ? span->value() : -1;
+    resultSpan = customTab ? span->value() : -1;
     preferTab = outputs.contains("tab") && !outputs.contains("band") && !outputs.contains("guitar");
     for (auto i = choices.cbegin(); i != choices.cend(); ++i)
         arguments << "--" + i.key() << i.value()->currentData().toString();
-    if (tab->isChecked())
+    if (customTab)
     {
         QString pitches = tuning->currentText();
         int preset = tuning->findText(pitches);
@@ -419,7 +461,7 @@ void Studio::run()
         if (clean->isChecked())
             arguments << "--tab-clean";
     }
-    if (guitar->isChecked() && rhythm->isChecked())
+    if (mode == "guitar" && rhythm->isChecked())
         arguments << "--rhythm-only";
     if (tempo->value())
         arguments << "--tempo" << QString::number(tempo->value());
@@ -536,12 +578,26 @@ void Studio::finish(int code)
         showResults();
     setBusy(false);
     if (!cancelling && !code && results->count() > 0)
-        emit openScore(results->currentData().toString(), resultSpan);
+        emit openScore(results->currentData().toString(), selectedSpan());
+}
+int Studio::selectedSpan() const
+{
+    // Combined detections must not go through the octave-shifting TAB repair pass.
+    const auto path = results->currentData().toString();
+    return (path.endsWith("guitar-evidence.v1.json") || path.endsWith("guitar-calibrated.v1.json")) ? -1 : resultSpan;
 }
 void Studio::showResults()
 {
     if (job.isEmpty())
         return status->setText("No results folder reported.");
+    const auto evidence = job + "/guitar-evidence.v1.json";
+    if (QFileInfo::exists(evidence))
+    {
+        results->addItem(arguments.contains("voice") ? "Voice to guitar" : "Combined solo guitar", evidence);
+        const auto pilot = job + "/guitar-calibrated.v1.json";
+        if (QFileInfo::exists(pilot))
+            results->addItem("Calibrated solo guitar (pilot)", pilot);
+    }
     // Open the job so exchange can preserve performance timing and solo instrument settings.
     if (preferTab)
     {
@@ -583,9 +639,28 @@ QWidget *Studio::chat()
 {
     auto page = new QWidget;
     auto layout = new QVBoxLayout(page);
+    page->setObjectName("codexPanel");
+    page->setAttribute(Qt::WA_StyledBackground);
+    page->setStyleSheet(R"(
+        QWidget#codexPanel, #codexPanel QLabel, #codexPanel QCheckBox, #codexPanel QPlainTextEdit#conversation {
+            background:#191a1b; color:#c7c7c7;
+        }
+        #codexPanel QPlainTextEdit { font:11pt "Segoe UI"; padding:5px; }
+        #codexPanel QLabel#section { color:#ededed; font:600 11pt "Segoe UI"; }
+        #codexPanel QPushButton#clearChat { background:transparent; color:#aaa; }
+        #codexPanel QPushButton#clearChat:hover { background:#303132; color:white; }
+        QFrame#composer { background:#222324; border:1px solid #333435; border-radius:20px; }
+        #composer QPlainTextEdit#chatPrompt { background:transparent; border:none; padding:0; color:#ddd; }
+        #composer QPushButton { padding:0; border-radius:16px; font:15pt "Segoe UI Symbol"; }
+        #composer QPushButton#send:enabled { background:#257da2; color:white; }
+        #composer QPushButton#send:hover { background:#3193bd; }
+        #composer QLabel { background:transparent; color:#aaa; }
+    )");
+    layout->setContentsMargins(10, 6, 10, 10);
     auto heading = new QLabel("Codex");
     heading->setObjectName("section");
-    auto clear = new QPushButton("Clear");
+    auto clear = new QPushButton("Clear chat");
+    clear->setObjectName("clearChat");
     layout->addWidget(line(heading, clear));
     auto conversation = new QPlainTextEdit;
     conversation->setObjectName("conversation");
@@ -593,12 +668,12 @@ QWidget *Studio::chat()
     conversation->setPlaceholderText("Ask about a chord, fingering or passage.");
     layout->addWidget(conversation, 1);
     auto selected = new QCheckBox("Include selected notes");
-    layout->addWidget(selected);
+
     auto editMode = new QCheckBox("Edit selection or current bar");
     editMode->setObjectName("editScore");
     editMode->setToolTip(
         "Send selected notes, or the current bar if nothing is selected, to Codex for an edit proposal.");
-    layout->addWidget(editMode);
+
     connect(editMode, &QCheckBox::toggled, selected, &QWidget::setDisabled);
     auto review = new QWidget;
     auto reviewLayout = new QVBoxLayout(review);
@@ -627,13 +702,37 @@ QWidget *Studio::chat()
     auto prompt = new QPlainTextEdit;
     prompt->setObjectName("chatPrompt");
     prompt->setPlaceholderText("Message Codex...");
-    prompt->setFixedHeight(86);
-    layout->addWidget(prompt);
-    auto send = new QPushButton("Send");
+    prompt->setFixedHeight(60);
+    auto statusLabel = new QLabel("Work locally");
+    statusLabel->setObjectName("chatStatus");
+    auto timer = new QTimer(statusLabel);
+    timer->setInterval(350);
+    connect(timer, &QTimer::timeout, statusLabel, [statusLabel] {
+        auto text = statusLabel->text();
+        statusLabel->setText(text.endsWith("...") ? "Thinking." : text + ".");
+    });
+    layout->addWidget(selected);
+    layout->addWidget(editMode);
+    auto composer = new QFrame;
+    composer->setObjectName("composer");
+    auto box = new QVBoxLayout(composer);
+    box->setContentsMargins(12, 10, 9, 8);
+    box->addWidget(prompt);
+    auto actions = new QHBoxLayout;
+    actions->addWidget(statusLabel, 1);
+    auto send = new QPushButton(QStringLiteral("\u2191"));
     send->setObjectName("send");
-    auto stop = new QPushButton("Stop");
-    stop->setEnabled(false);
-    layout->addWidget(line(send, stop));
+    auto stop = new QPushButton(QStringLiteral("\u25A0"));
+    stop->hide();
+    for (auto button : {send, stop})
+    {
+        button->setFixedSize(32, 32);
+        button->setAccessibleName(button == send ? "Send" : "Stop");
+        button->setToolTip(button->accessibleName());
+        actions->addWidget(button);
+    }
+    box->addLayout(actions);
+    layout->addWidget(composer);
     if (chatProgram.isEmpty() || !chatDir.isValid())
     {
         conversation->setPlainText("Codex CLI unavailable. Install and sign in to Codex, then reopen MT.");
@@ -646,9 +745,15 @@ QWidget *Studio::chat()
     connect(stop, &QPushButton::clicked, this, [this] { terminateTree(assistant); });
     auto done = [=](QString message) {
         editMode->setEnabled(true);
-        conversation->appendPlainText(message + "\n");
+        if (message.startsWith("Codex\n"))
+            conversation->appendHtml("<b>Codex</b><br>" + message.mid(6).toHtmlEscaped().replace("\n", "<br>") + "<br>");
+        else
+            conversation->appendPlainText(message + "\n");
         send->setEnabled(true);
-        stop->setEnabled(false);
+        timer->stop();
+        statusLabel->setText("Work locally");
+        stop->hide();
+        send->show();
         clear->setEnabled(true);
     };
     connect(&assistant, &QProcess::errorOccurred, this, [this, done](auto error) {
@@ -714,18 +819,22 @@ QWidget *Studio::chat()
                 if (note.string >= 0)
                     context += QString(", string %1 fret %2")
                                    .arg(note.string + 1)
-                                   .arg(doc.track().fret(note.pitch, note.string));
+                                   .arg(doc.track().tabFret(note));
                 context += "\n";
             }
         }
-        conversation->appendPlainText("You\n" + question + "\n");
+        conversation->appendHtml("<b style='color:#75bee4'>You</b><br>" +
+                                 question.toHtmlEscaped().replace("\n", "<br>") + "<br>");
         history << "User: " + question + (editing ? QString() : context);
         editMode->setEnabled(false);
         while (history.size() > 15)
             history.removeFirst();
         prompt->clear();
         send->setEnabled(false);
-        stop->setEnabled(true);
+        send->hide();
+        stop->show();
+        statusLabel->setText("Thinking.");
+        timer->start();
         clear->setEnabled(false);
         assistant.setWorkingDirectory(chatDir.path());
         assistant.start(chatProgram, {"exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",

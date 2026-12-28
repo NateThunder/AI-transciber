@@ -2,6 +2,7 @@
 
 #include <QtCore>
 #include <array>
+#include <optional>
 
 namespace mt
 {
@@ -11,6 +12,26 @@ constexpr int maxStrings = 12;
 inline constexpr std::array tupletCounts{3, 5, 6, 7, 9, 10, 11, 12, 13};
 int tupletLength(int tick, int base, int count);
 inline const QVector<int> standard{64, 59, 55, 50, 45, 40};
+
+struct Harmonic
+{
+    enum Kind { Natural, ArtificialOctave } kind;
+    int baseFret, touchFret;
+    bool operator==(const Harmonic &) const = default;
+    int displayed() const { return kind == Natural ? touchFret : baseFret; }
+    static int interval(int node)
+    {
+        switch (node)
+        {
+        case 12: return 12;
+        case 7: case 19: return 19;
+        case 5: case 24: return 24;
+        case 4: case 9: case 16: return 28;
+        case 3: return 31;
+        default: return -1;
+        }
+    }
+};
 
 struct Note
 {
@@ -22,6 +43,7 @@ struct Note
     int sourceTick = -1, sourceLength = 0, sourceVelocity = 0;
     bool edited = false;
     int tuplet = 0;
+    std::optional<Harmonic> harmonic; // New GP imports use sounding pitch. Legacy effects use fret pitch.
     QStringList effects() const { return technique.split('|', Qt::SkipEmptyParts); }
     bool hasEffect(const QString &name) const { return technique == name || (technique.contains('|') && effects().contains(name)); }
     void setEffect(const QString &name, bool enabled)
@@ -39,6 +61,8 @@ struct Note
                 list.removeAll(name == "Hammer-on" ? "Pull-off" : "Hammer-on");
             list.append(name);
         }
+        if (harmonic && !list.contains(harmonic->kind == Harmonic::Natural ? "Natural harmonic" : "Artificial harmonic"))
+            harmonic.reset();
         technique = list.join('|');
     }
     int start() const
@@ -60,6 +84,7 @@ struct Control
 
 using FretCosts = QHash<int, std::array<int, maxStrings>>;
 
+struct Score;
 struct Track
 {
     QString name = "Guitar";
@@ -76,19 +101,14 @@ struct Track
     }
     int playbackPitch(const Note &n) const
     {
-        if (!n.technique.contains("harmonic", Qt::CaseInsensitive))
+        if (n.harmonic || !n.technique.contains("harmonic", Qt::CaseInsensitive))
             return n.pitch;
         if (n.hasEffect("Natural harmonic") && n.string >= 0 && n.string < strings())
         {
             const int open = openPitch(n.string);
-            switch (n.pitch - open)
-            {
-            case 12: return qMin(127, open + 12);
-            case 7: case 19: return qMin(127, open + 19);
-            case 5: case 24: return qMin(127, open + 24);
-            case 4: case 9: case 16: return qMin(127, open + 28);
-            case 3: return qMin(127, open + 31);
-            }
+            const int interval = Harmonic::interval(n.pitch - open);
+            if (interval >= 0)
+                return qMin(127, open + interval);
         }
         return qMin(127, n.pitch + 12);
     }
@@ -105,12 +125,40 @@ struct Track
     {
         return string >= 0 && string < strings() && fret(pitch, string) >= low && fret(pitch, string) <= high;
     }
+    int tabFret(const Note &n) const
+    {
+        return n.harmonic ? n.harmonic->displayed() : fret(n.pitch, n.string);
+    }
+    bool fits(const Note &n, int s) const
+    {
+        if (!n.harmonic)
+            return fits(n.pitch, s);
+        const auto &h = *n.harmonic;
+        if (s < 0 || s >= strings() || h.displayed() < low || h.displayed() > high)
+            return false;
+        if (h.kind == Harmonic::ArtificialOctave)
+            return h.touchFret == h.baseFret + 12 && n.pitch == openPitch(s) + h.touchFret &&
+                   n.hasEffect("Artificial harmonic");
+        const int interval = Harmonic::interval(h.touchFret);
+        return h.baseFret == 0 && interval >= 0 && n.pitch == openPitch(s) + interval &&
+               n.hasEffect("Natural harmonic");
+    }
     Note *find(int id);
     void optimise(int from = 0, int to = maxTick, const FretCosts &costs = {});
-    bool midi2tab(int span);
+    QHash<int, int> joinWrittenTies(); // continuation ID to first note ID
+    bool midi2tab(int span, const Score *score = nullptr, QString *error = nullptr);
     void arrangeTab(int span, const FretCosts &costs = {});
     bool operator==(const Track &) const = default;
 };
+
+struct TabChoice
+{
+    QMap<int, int> strings; // track note index to string, valid only for this snapshot
+    double cost = 0, travel = 0;
+    int fingers = 0, span = 0, missing = 0;
+};
+QVector<TabChoice> tabChoices(const Track &track, int span, const Score *score,
+                              const QSet<int> &selection, QString *error, int limit = 4);
 
 struct Bar
 {

@@ -14,7 +14,7 @@ $tab = '.runtime\TabSampler'
 foreach ($dir in @($editor,"$overlay\LocalScore","$overlay\$tab\offline",'out\extras\yue')) {
     New-Item -Force -ItemType Directory $dir | Out-Null
 }
-foreach ($file in 'MT Application.exe','exchange.py','TuxGuitar-LICENSE.txt') {
+foreach ($file in 'MT Application.exe','exchange.py','guitar_evidence.py','guitar_review.py','guitar_passages.py','mt-spectrum.exe','TuxGuitar-LICENSE.txt') {
     Copy-Item "build-installer\Release\$file" $editor
 }
 if (Test-Path 'build-installer\Release\mt-fret.exe') {

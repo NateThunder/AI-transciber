@@ -210,7 +210,7 @@ void Document::moveString(int step)
     if (selection.isEmpty())
         return report("Select a note to change its string.");
     for (const auto &n : std::as_const(track().notes))
-        if (selection.contains(n.id) && (n.string < 0 || !track().fits(n.pitch, n.string + step)))
+        if (selection.contains(n.id) && (n.string < 0 || !track().fits(n, n.string + step)))
             return report("This pitch cannot be played on the adjacent string.");
 
     change([&] {
@@ -245,7 +245,7 @@ void Document::overwriteNotes(Track &partTrack, int &nextId, bool byString) cons
             note.edited = true;
         else
             commitTiming(note);
-        if (partTrack.guitar && !note.locked && !partTrack.fits(note.pitch, note.string))
+        if (partTrack.guitar && !note.locked && !partTrack.fits(note, note.string))
             note.string = -1;
         edits[lane(note)].append(note);
     }
@@ -389,6 +389,8 @@ void Document::enter(int fret, int requested, bool merge)
                 target = &current.notes.last();
                 target->tuplet = span == entryLength(tick) ? tuplet : 0;
             }
+            if (target->harmonic)
+                target->setEffect(target->harmonic->kind == Harmonic::Natural ? "Natural harmonic" : "Artificial harmonic", false);
             target->pitch = value;
             target->string = requested;
             target->locked = requested >= 0;

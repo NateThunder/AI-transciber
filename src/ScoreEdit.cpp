@@ -22,7 +22,7 @@ QString describe(const Note &n, const Score &score, int part)
                          .arg(n.velocity)
                          .arg(n.voice);
     if (n.string >= 0)
-        result += QString("  %1:%2").arg(n.string + 1).arg(track.fret(n.pitch, n.string));
+        result += QString("  %1:%2").arg(n.string + 1).arg(track.tabFret(n));
     if (n.tie)
         result += "  tied";
     return result;
@@ -56,6 +56,8 @@ QString ScoreEdit::capture(Document &doc)
                                  {"tie", n.tie},
                                  {"bar", i + 1},
                                  {"string", n.string + 1},
+                                 {"fret", n.string >= 0 ? track.tabFret(n) : -1},
+                                 {"technique", n.technique},
                                  {"locked", n.locked}});
     }
     QJsonArray tuning;
@@ -167,7 +169,7 @@ QString ScoreEdit::prepare(QString reply)
             if (changed.contains(n.id))
             {
                 n.string = copy.find(n.id)->string;
-                require(n.string >= 0 && track.fits(n.pitch, n.string),
+                require(n.string >= 0 && track.fits(n, n.string),
                         "No playable fingering. Try a different pitch or unlock the string.");
                 for (auto &other : std::as_const(track.notes))
                     if (other.id != n.id && !changed.contains(other.id) && other.string == n.string)

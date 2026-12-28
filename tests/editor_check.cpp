@@ -244,6 +244,25 @@ int main(int argc, char **argv)
     spanStudio->spanControl()->setValue(originalSpan);
     CHECK(editSpan->value() == originalSpan);
     window.show();
+    auto tempoBox = window.findChild<QSpinBox *>("transportTempo");
+    CHECK(tempoBox && tempoBox->suffix() == " bpm");
+    if (qEnvironmentVariableIsSet("MT_TEMPO_PREVIEW"))
+        CHECK(tempoBox->grab().save(qEnvironmentVariable("MT_TEMPO_PREVIEW")));
+    if (qEnvironmentVariableIsSet("MT_AGENT_PREVIEW"))
+    {
+        auto panel = window.findChild<QDockWidget *>("chatgptAgent");
+        CHECK(panel);
+        panel->show();
+        auto actions = panel->findChild<QStackedWidget *>("agentActions");
+        auto thinking = panel->findChild<QLabel *>("agentThinking");
+        CHECK(actions && thinking && thinking->isHidden());
+        actions->setCurrentIndex(1);
+        CHECK(QTest::qWaitFor([&] { return thinking->isVisible() && thinking->text() == "Thinking..."; }, 2000));
+        CHECK(panel->grab().save(qEnvironmentVariable("MT_AGENT_PREVIEW")));
+        actions->setCurrentIndex(0);
+        CHECK(thinking->isHidden() && actions->currentWidget()->isEnabled());
+        return 0;
+    }
     if (argc > 1)
         QTimer::singleShot(160, &window, [] {
             if (auto message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
@@ -424,6 +443,18 @@ int main(int argc, char **argv)
     explorer->click();
     QTest::qWait(30);
     CHECK(navigation->isVisible() && explorer->isChecked());
+    auto tools = window.findChild<QDockWidget *>("tools");
+    auto editButton = window.findChild<QToolButton *>("Editing tools");
+    CHECK(tools && editButton);
+    tools->hide();
+    CHECK(!editButton->isChecked());
+    editButton->click();
+    CHECK(tools->isVisible() && editButton->isChecked() && navigation->isVisible());
+    CHECK(window.dockWidgetArea(tools) == Qt::LeftDockWidgetArea);
+    editButton->click();
+    CHECK(!tools->isVisible() && !editButton->isChecked());
+    tools->toggleViewAction()->trigger();
+    CHECK(tools->isVisible() && editButton->isChecked());
     transcribe->click();
     QTest::qWait(30);
     CHECK(window.findChild<QLineEdit *>("sheetSource")->isVisible() && studio->isVisible());
@@ -467,7 +498,7 @@ int main(int argc, char **argv)
         mode->setChecked(true);
         prompt->setPlainText("Set the selected note velocity to 73 and make it an eighth note.");
         for (auto button : studio->findChildren<QPushButton *>())
-            if (button->text() == "Send")
+            if (button->objectName() == "send")
             {
                 button->click();
                 CHECK(QTest::qWaitFor([&] { return button->isEnabled(); }, 90000));
@@ -493,11 +524,19 @@ int main(int argc, char **argv)
             "What is the fifth string of a standard six-string guitar tuned to? Reply with just the pitch.");
         for (auto button : studio->findChildren<QPushButton *>())
         {
-            if (button->text() != "Send")
+            if (button->objectName() != "send")
                 continue;
             CHECK(button->isEnabled());
             button->click();
+            auto status = studio->findChild<QLabel *>("chatStatus");
+            CHECK(status && status->text() == "Thinking.");
+            if (qEnvironmentVariableIsSet("MT_EDITOR_PREVIEW"))
+            {
+                CHECK(QTest::qWaitFor([&] { return status->text() == "Thinking..."; }, 2000));
+                CHECK(studio->grab().save(qEnvironmentVariable("MT_EDITOR_PREVIEW")));
+            }
             CHECK(QTest::qWaitFor([&] { return button->isEnabled(); }, 90000));
+            CHECK(status->text() == "Work locally");
             for (auto field : studio->findChildren<QPlainTextEdit *>())
             {
                 if (!field->toPlainText().startsWith("You"))
@@ -509,6 +548,27 @@ int main(int argc, char **argv)
         }
         return 1;
     }
+    auto combined = window.findChild<QCheckBox *>("combinedGuitar");
+    CHECK(combined && !combined->isChecked());
+    auto recording = window.findChild<QComboBox *>("guitarRecording");
+    auto more = window.findChild<QCheckBox *>("guitarMore");
+    CHECK(recording && more && recording->isHidden() && more->isHidden());
+    combined->setChecked(true);
+    CHECK(!recording->isHidden() && recording->currentData() == "combined" && more->isHidden());
+    for (const auto mode : {"guitar", "bass", "tab"})
+    {
+        const int index = recording->findData(mode);
+        CHECK(index >= 0);
+        recording->setCurrentIndex(index);
+        CHECK(!more->isHidden() && more->isChecked() == (recording->currentData() == "tab"));
+    }
+    const int voiceIndex = recording->findData("voice");
+    CHECK(voiceIndex >= 0);
+    recording->setCurrentIndex(voiceIndex);
+    CHECK(recording->currentText() == "Voice to guitar" && more->isHidden() && !more->isChecked());
+    recording->setCurrentIndex(0);
+    combined->setChecked(false);
+    CHECK(recording->isHidden() && more->isHidden());
     if (qEnvironmentVariableIsSet("MT_SHEET_SOURCE"))
     {
         transcribe->click();
@@ -523,10 +583,20 @@ int main(int argc, char **argv)
             {
                 if (box->text() == "Lead sheet")
                     box->setChecked(false);
-                if (box->text() == "Guitar / bass TAB")
-                    box->setChecked(true);
+
             }
         }
+        const bool voice = qEnvironmentVariableIsSet("MT_SHEET_VOICE");
+        const bool solo = voice || qEnvironmentVariableIsSet("MT_SHEET_COMBINED");
+        if (voice)
+            recording->setCurrentIndex(voiceIndex);
+        combined->setChecked(solo || qEnvironmentVariableIsSet("MT_SHEET_TEST_ROOT"));
+        if (!solo && combined->isChecked())
+            recording->setCurrentIndex(recording->findData("tab"));
+        if (solo)
+            for (auto box : navigation->findChildren<QCheckBox *>())
+                if (box->text() == "First 30 seconds")
+                    box->setChecked(true);
         source->setText(qEnvironmentVariable("MT_SHEET_SOURCE"));
         output->setText(dir.path());
         start->click();
@@ -540,6 +610,20 @@ int main(int argc, char **argv)
                 qInfo() << field->toPlainText().right(800);
         CHECK(results->count() > 0 && QFileInfo::exists(results->currentData().toString()));
         CHECK(doc->dirty() && !doc->track().notes.isEmpty());
+        if (solo)
+        {
+            CHECK(results->currentData().toString().endsWith("guitar-evidence.v1.json"));
+            if (voice)
+                CHECK(results->currentText() == "Voice to guitar" && doc->track().name == "Voice to guitar");
+            if (qEnvironmentVariableIsSet("MT_SHEET_EXPECT_PILOT"))
+            {
+                CHECK(results->itemText(1) == "Calibrated solo guitar (pilot)");
+                const auto pilot = results->itemData(1).toString();
+                CHECK(pilot.endsWith("guitar-calibrated.v1.json") && QFileInfo::exists(pilot));
+            }
+            CHECK(doc->score.tracks.size() == 1 && !doc->score.sourceTab && doc->track().guitar);
+            CHECK(doc->track().notes.first().sourceTick >= 0);
+        }
         CHECK(doc->save(dir.filePath("transcribed.mt")));
         window.close();
         return 0;
@@ -847,10 +931,36 @@ int main(int argc, char **argv)
     for (auto action : window.findChildren<QAction *>())
         if (action->text() == "Instrument and tuning...")
         {
+            bool soundChecked = false;
+            QTimer::singleShot(0, &window, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                auto sound = dialog->findChild<QComboBox *>("midiProgram");
+                if (sound && sound->count() == 128 && sound->currentIndex() == doc->track().program
+                    && sound->itemText(26) == "Jazz electric guitar (26)" && sound->itemText(127) == "Gunshot (127)")
+                {
+                    sound->setCurrentIndex(25);
+                    soundChecked = true;
+                    for (auto button : dialog->findChildren<QPushButton *>())
+                        if (button->text() == "Keep fingering")
+                        {
+                            button->click();
+                            return;
+                        }
+                }
+                dialog->reject();
+            });
+            action->trigger();
+            CHECK(soundChecked && doc->track().program == 25);
+            doc->undo();
+            CHECK(doc->score == beforeTuning);
             QTimer::singleShot(0, &window, [] {
                 auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
                 if (!dialog)
                     return;
+                if (qEnvironmentVariableIsSet("MT_TUNING_PREVIEW"))
+                    dialog->grab().save(qEnvironmentVariable("MT_TUNING_PREVIEW"));
                 for (auto box : dialog->findChildren<QComboBox *>())
                 {
                     int index = box->findText("Hybrid D standard", Qt::MatchContains);
@@ -990,6 +1100,64 @@ int main(int argc, char **argv)
         imported.sourceTab = false;
         doc->replace(imported);
         CHECK(trigger("Regenerate TAB") && doc->track().notes[0].string == 1);
+        QSignalSpy warning(doc, &Document::warning);
+        imported.sourceTab = true;
+        doc->replace(imported);
+        doc->selection = {1};
+        CHECK(trigger("Alternative fingerings") && doc->score == imported && !doc->canUndo());
+        CHECK(!warning.isEmpty() && warning.last().first().toString().contains("preserved"));
+        imported.sourceTab = false;
+        imported.tracks[0].notes[0].offset = 12;
+        imported.tracks[0].notes[0].gate = -20;
+        imported.tracks[0].notes[1].locked = true;
+        doc->replace(imported);
+        for (int mode : {0, 1, 2})
+        {
+            doc->selection = {1};
+            bool inspected = false;
+            int proposed = -1;
+            QTimer::singleShot(0, &window, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                auto combo = dialog->findChild<QComboBox *>("fingeringChoices");
+                auto table = dialog->findChild<QTableWidget *>("fingeringChanges");
+                if (combo && combo->count() > 1 && table && table->rowCount() == 1)
+                {
+                    QString first = table->item(0, 3)->text();
+                    combo->setCurrentIndex(1);
+                    auto cell = table->item(0, 3)->text();
+                    proposed = cell.section(':', 0, 0).toInt() - 1;
+                    inspected = first != cell && proposed > 0 && doc->score == imported;
+                }
+                if (mode == 1)
+                    doc->selection = {2};
+                if (mode)
+                    dialog->accept();
+                else
+                    dialog->reject();
+            });
+            CHECK(trigger("Alternative fingerings") && inspected);
+            if (mode != 2)
+                CHECK(doc->score == imported && !doc->canUndo());
+            else
+            {
+                auto expected = imported;
+                expected.tracks[0].notes[0].string = proposed;
+                CHECK(doc->score == expected && doc->canUndo());
+                doc->undo();
+                CHECK(doc->score == imported && !doc->canUndo());
+                doc->undo(true);
+                CHECK(doc->score == expected);
+            }
+        }
+        imported.tracks[0].notes[0].pitch = 99;
+        imported.tracks[0].notes[0].string = -1;
+        doc->replace(imported);
+        doc->selection = {1};
+        warning.clear();
+        CHECK(trigger("Alternative fingerings") && doc->score == imported && !doc->canUndo());
+        CHECK(!warning.isEmpty() && warning.last().first().toString().contains("No playable"));
         doc->replace(prior);
     }
     recentWindow.close();

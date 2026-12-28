@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory() as folder:
     exchange.write_gp(exchange.finish(score), path)
     notes = exchange.read(path)["tracks"][0]["notes"]
     assert [set(n["technique"].split("|")) for n in notes] == expected
-    assert all(n["locked"] and n["string"] == 0 and n["pitch"] == 76 for n in notes)
+    assert all(n["locked"] and n["string"] == 0 for n in notes)
+    assert [n["pitch"] for n in notes] == [88, 76]
     print("GP5 combined effects passed")
 
     import guitarpro

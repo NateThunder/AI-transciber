@@ -16,7 +16,8 @@ private:
     QComboBox *model;
     QLineEdit *key;
     QTextEdit *chat, *input;
-    QPushButton *send;
+    QPushButton *send, *stop;
+    QStackedWidget *actions;
     QJsonArray history;
     QTimer bridgeTimer;
     QString bridgePath, snapshotToken;

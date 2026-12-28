@@ -1,5 +1,5 @@
 #pragma once
-#include "Score.h"
+#include "Metronome.h"
 #include <QAudioSink>
 #include <QAudioDecoder>
 
@@ -38,6 +38,7 @@ class JazzSampler : public QObject
     void stop();
     int select(int pitch, int string, bool harmonic) const;
     void message(int midi, int id, int sample);
+    void click(bool accented);
     void mix(QSpan<float> stereo);
     static QString discover();
   signals:
@@ -67,6 +68,7 @@ class JazzSampler : public QObject
     };
     QVector<Sample> samples;
     QMutex mutex;
+    ClickVoice clickVoice;
     std::array<Voice, 64> voices{};
     std::array<Channel, 16> channels{};
     QString description = "Windows MIDI";

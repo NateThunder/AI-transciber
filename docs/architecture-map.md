@@ -444,20 +444,22 @@ FILES OUT
 ~~~text
 site/index.html -------------------------> Windows download: MT-Windows-x64.zip
     +-- /demo/ -> src/web/index.html + demo.js
-                     |-- browser file APIs -> load / download .mt or MIDI
+                     |-- storage.js -> IndexedDB, local file handles and downloads
                      |-- @tonejs/midi -> JS conversion to/from score data
-                     |-- Web Audio -> play / tone / stop
+                     |-- formats.js + legacy-gp.js -> alphaTab, MusicXML and Guitar Pro
+                     |-- playback.js -> Web Audio, SpessaSynth, GeneralUser GS
+                     |-- workspace.js -> menus, dialogs, shortcuts and mixer
                      +-- Qt loader -> editor.js + editor.wasm
                              |
-                         src/web/main.cpp :: Editor
+                         src/web/main.cpp :: Editor + Editing.h
                              |-- Score::study or loadProject
-                             |-- MIDI load -> Track::optimise
+                             |-- MIDI load -> Track::midi2tab
                              |-- shared Score, Document, Views, StaffRhythm
                              +-- vertical splitter: score/TAB over piano roll
 
   No desktop Python, WinMM, native GGML workers or MuseScore subprocesses.
-  Browser files stay on the device. The Windows merge dialog lives in
-  MainWindow.cpp, outside the browser target.
+  Browser files stay on the device. The browser and Windows merge dialogs
+  share MergeTracks.h. See docs/browser-issues.md for verification and limitations.
 ~~~
 
 ## [9] Source tree, builds, tests and deployment

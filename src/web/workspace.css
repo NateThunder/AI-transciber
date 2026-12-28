@@ -1,0 +1,42 @@
+/* Compact desktop command bars frame the shared Qt score canvas. */
+:root { color-scheme:dark; accent-color:#58adff }
+header,nav { padding:5px 10px; gap:5px; font-size:13px }
+header { background:#191919 }
+header a { font-size:14px }
+button,select { padding:5px 9px }
+#menus,.pair,.actions { display:flex; gap:4px }
+#menus { flex-wrap:wrap }
+#menus button { border:0; background:transparent; border-radius:3px }
+#menus button:hover,#menus button[aria-expanded=true],#menus button:focus-visible { background:#33475a; color:white }
+.popup { position:fixed; z-index:10; background:#262626; border:1px solid #484848; border-radius:5px; padding:4px; box-shadow:0 8px 28px #0009; max-height:78dvh; overflow:auto; width:min(288px,100vw) }
+.popup button { width:100%; display:flex; justify-content:space-between; padding:6px 10px; text-align:left }
+kbd,#saved { color:#acbaca; font:12px "Segoe UI",sans-serif }
+#title { margin-left:auto; color:#ddd; font-weight:600 }
+#saved { margin-right:8px }
+#play,#apply { background:#096db2; color:white }
+#tempo { font-variant-numeric:tabular-nums; color:#b8dcff }
+#studio { width:224px }
+#studio label { display:block; margin:8px 0 }
+#studio input[type=range],#lane { width:100%; margin:6px 0 0 }
+#studio output { float:right; font-variant-numeric:tabular-nums }
+#studio .active { border-left:3px solid #58adff; background:#232c35; padding-left:9px }
+.trackName { width:100%; text-align:left; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; background:none; border:none; font-weight:600 }
+.pair { margin-top:6px }
+.pair>* { flex:1; min-width:0 }
+#duration button { height:36px; padding-top:13px }
+#effects button { min-height:30px; padding:4px }
+aside section { padding:10px 12px }
+aside { scrollbar-width:thin }
+dialog { color:#eee; border:1px solid #505050; border-radius:7px; padding:0; background:#232323; width:min(425px,96vw); box-shadow:0 16px 60px #000a }
+dialog::backdrop { background:#0007 }
+dialog h2 { font-size:16px; padding:14px 18px; border-bottom:1px solid #444 }
+#inputs { padding:8px 18px }
+#inputs label { display:grid; grid-template-columns:1fr 1.2fr; align-items:center; gap:10px; margin:8px 0; font-size:13px }
+#inputs select,#inputs input { min-width:0; background:#161616; color:white; border:1px solid #555; padding:6px; border-radius:4px }
+#inputs input[type=checkbox] { justify-self:start }
+#problem { margin:0 18px; color:#ffb7a3 }
+.actions { justify-content:end; padding:14px 18px; gap:8px }
+.actions button { min-width:78px }
+footer { padding:5px 12px; min-height:28px; font-size:12px }
+@media(max-width:1100px) { #saved,#title { display:none } #menus { margin-right:auto } }
+@media(max-width:720px) { header,nav { font-size:12px; padding:3px; gap:2px } header button,nav button,nav select { padding:4px } header a { display:none } #menus { gap:0 } }

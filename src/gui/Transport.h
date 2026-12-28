@@ -3,7 +3,7 @@
 #include "JazzSampler.h"
 #include <QAudioOutput>
 #include <QMediaPlayer>
-#include <QSoundEffect>
+#include "Metronome.h"
 
 namespace mt
 {
@@ -20,7 +20,7 @@ class Transport : public QObject
     void stop();
     void rewind();
     bool written = false, original = false, loop = false;
-    bool metronome = false;
+    Metronome metronome;
     bool playing() const
     {
         return timer.isActive();
@@ -38,9 +38,6 @@ class Transport : public QObject
     void *device = nullptr;
     QMediaPlayer player;
     double renderDuration = 0, renderOffset = 0;
-    QSoundEffect beatClick, accentClick;
-    QVector<QPair<double, bool>> clicks;
-    int clickCursor = 0;
     QElapsedTimer elapsed;
     QTimer timer, preview;
     QVector<Span> spans;

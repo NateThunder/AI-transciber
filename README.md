@@ -1,6 +1,12 @@
 # MT Application
 
-Windows desktop music editor in C++20 and Qt 6 Widgets.
+Music notation, guitar TAB and MIDI editing for Windows and desktop browsers.
+
+**[Open the live web editor](https://mt-score-editor.netlify.app/demo/)** · [Current Windows x64 ZIP](https://github.com/NateThunder/AI-transciber/raw/refs/heads/main/site/MT-Windows-x64.zip) · [Web demo ZIP](https://github.com/NateThunder/AI-transciber/raw/refs/heads/main/MT-Web-Demo.zip)
+
+Extract the Windows ZIP before running MT Application.exe. This build uses built-in fingering and excludes optional model weights. The installer links below refer to the separately packaged release.
+
+To host the browser build locally, extract the web ZIP, run `python -m http.server 8080 --bind 127.0.0.1` in the extracted folder and open [the local demo](http://127.0.0.1:8080/demo/). Files stay on your device. See [browser checks and limitations](docs/browser-issues.md).
 
 ## Demo
 
@@ -17,6 +23,12 @@ See [MT architecture](ARCHITECTURE.md) for score playback and platform support.
 Run the installer with an internet connection and Windows App Installer (WinGet). Choose the editor folder, then enter a short writable AI folder such as `D:\MT-AI` at the console prompt. Allow at least 25 GB of free space for downloads, extraction and models. Setup downloads and verifies Local Score and YuE2, installs missing dependencies and opens the editor. Rerun Configure MT Application from the Start menu to resume after interruption. AI files are kept separately when uninstalling.
 
 Guitar separation requires Ubuntu on WSL2. Setup asks before enabling it. If Windows requests a reboot, finish Ubuntu initialization and rerun configuration. The editor and other transcription modes can run without WSL. AI Chat requires a separate Codex sign-in.
+
+### Guitar and bass TAB
+
+For a recording of one guitar, open the desktop transcription panel, select **Guitar / bass TAB** under **Create**, leave **Solo guitar** selected and choose **Create score**. Clear **Lead sheet** if you only want TAB. For a band recording choose **Guitar in a mix**. Choose **Bass** for solo bass or **Custom TAB** for manual tuning and arrangement controls. Use **First 30 seconds** for a shorter trial. This option needs the local YourMT3 and Ubuntu TabSampler/Basic Pitch environments. It opens one editable guitar track and keeps the other results available. Leave it unchecked to retain the existing workflow.
+
+The combined mode starts with TabSampler and checks additional attacks against YourMT3 and a more sensitive Basic Pitch pass. It can find extra notes and also introduce false positives. The results folder contains the three raw prediction files and `guitar-evidence.v1.json`. Open the evidence file in MT to regenerate the combined score without running inference again. Use a native MT project to save your edits. See the [comparison and limitations](docs/transcription-issues.md#2026-12-27--phase-2-combined-solo-guitar).
 
 ### Build from a clone
 

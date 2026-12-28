@@ -117,6 +117,8 @@ QString Track::retune(const Track &before, bool keep)
     {
         if (!guitar)
         {
+            if (n.harmonic)
+                n.setEffect(n.harmonic->kind == Harmonic::Natural ? "Natural harmonic" : "Artificial harmonic", false);
             n.string = -1;
             n.locked = false;
         }
@@ -124,11 +126,15 @@ QString Track::retune(const Track &before, bool keep)
         {
             if (n.string >= strings())
                 return "A removed string is in use. Choose Adjust fingering.";
-            int f = before.fret(n.pitch, n.string);
+            int f = before.tabFret(n);
             if (f < low || f > high)
                 return "An existing fret is outside the new range.";
-            n.pitch = openPitch(n.string) + f;
+            n.pitch += openPitch(n.string) - before.openPitch(n.string);
+            if (n.pitch > 127)
+                return "Retuning exceeds MIDI range.";
         }
+        else if (n.harmonic && !fits(n, n.string))
+            return "Retuning would change a harmonic. Keep the fingering or remove the harmonic first.";
         else if (n.locked && !fits(n.pitch, n.string))
             n.locked = false;
     }
@@ -338,7 +344,7 @@ void phraseFingering(const Track &t, const QVector<Note *> &ordered, int span, c
 // Only for generated TAB or explicit regeneration with confirmation.
 void Track::arrangeTab(int span, const FretCosts &costs)
 {
-    if (!guitar || drums || std::any_of(notes.begin(), notes.end(), [](auto &n) { return n.locked; }))
+    if (!guitar || drums || std::any_of(notes.begin(), notes.end(), [](auto &n) { return n.locked || n.harmonic; }))
         return;
     optimise(0, maxTick, costs);
     QVector<Note *> ordered;
@@ -475,7 +481,7 @@ void Track::optimise(int from, int to, const FretCosts &costs)
     std::array<QVector<QPair<int, int>>, maxStrings> fixed;
     for (auto &n : notes)
     {
-        if (!n.locked && n.tick >= from && n.tick < to)
+        if (!n.locked && !n.harmonic && n.tick >= from && n.tick < to)
             editable.append(&n);
         else if (n.string >= 0 && n.string < strings())
             fixed[n.string].append({n.tick, n.tick + n.length});
@@ -622,7 +628,7 @@ QString Score::validate() const
                 n.sourceTick < -1 || n.sourceTick > maxTick || n.sourceLength > maxTick ||
                 (n.sourceTick >= 0 && (n.sourceLength < 1 || n.sourceVelocity < 1 || n.sourceVelocity > 127)) ||
                 n.offset < -n.tick || n.offset > maxTick || n.gate <= -n.length || n.gate > maxTick ||
-                (n.locked && n.string < 0) || (n.string >= 0 && !t.fits(n.pitch, n.string)))
+                ((n.locked || n.harmonic) && n.string < 0) || (n.string >= 0 && !t.fits(n, n.string)))
                 return "Invalid note, timing or fingering in " + t.name;
             ids.insert(n.id);
         }
@@ -720,23 +726,32 @@ QByteArray Score::json() const
         for (int p : t.tuning)
             tuning.append(p);
         for (const auto &n : t.notes)
-            notes.append(QJsonObject{{"id", n.id},
-                                     {"tick", n.tick},
-                                     {"length", n.length},
-                                     {"pitch", n.pitch},
-                                     {"string", n.string},
-                                     {"voice", n.voice},
-                                     {"velocity", n.velocity},
-                                     {"offset", n.offset},
-                                     {"gate", n.gate},
-                                     {"sourceTick", n.sourceTick},
-                                     {"sourceLength", n.sourceLength},
-                                     {"sourceVelocity", n.sourceVelocity},
-                                     {"edited", n.edited},
-                                     {"locked", n.locked},
-                                     {"tie", n.tie},
-                                     {"tuplet", n.tuplet},
-                                     {"technique", n.technique}});
+        {
+            QJsonObject note{{"id", n.id},
+                             {"tick", n.tick},
+                             {"length", n.length},
+                             {"pitch", n.pitch},
+                             {"string", n.string},
+                             {"voice", n.voice},
+                             {"velocity", n.velocity},
+                             {"offset", n.offset},
+                             {"gate", n.gate},
+                             {"sourceTick", n.sourceTick},
+                             {"sourceLength", n.sourceLength},
+                             {"sourceVelocity", n.sourceVelocity},
+                             {"edited", n.edited},
+                             {"locked", n.locked},
+                             {"tie", n.tie},
+                             {"tuplet", n.tuplet},
+                             {"technique", n.technique}};
+            if (n.harmonic)
+            {
+                const auto &h = *n.harmonic;
+                note["harmonic"] = QJsonObject{{"kind", h.kind == Harmonic::Natural ? "natural" : "artificialOctave"},
+                                                {"baseFret", h.baseFret}, {"touchFret", h.touchFret}};
+            }
+            notes.append(note);
+        }
         for (const auto &c : t.controls)
             controls.append(QJsonArray{c.tick, c.number, c.value});
         parts.append(QJsonObject{{"name", t.name},
@@ -773,11 +788,10 @@ QByteArray Score::json() const
 }
 
 // A written tie continues one attack. Keep only its head in the editable track.
-static void joinWrittenTies(Track &track)
+QHash<int, int> Track::joinWrittenTies()
 {
-    auto &notes = track.notes;
     if (std::none_of(notes.cbegin(), notes.cend(), [](const Note &n) { return n.tie; }))
-        return;
+        return {};
 
     // Index by end time as well as fingering so rests and unisons stay independent.
     using Key = std::tuple<int, int, int, int>;
@@ -786,7 +800,7 @@ static void joinWrittenTies(Track &track)
     for (int i = 0; i < notes.size(); ++i)
         order.append(i);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return notes[a].tick < notes[b].tick; });
-    QSet<int> absorbed;
+    QHash<int, int> absorbed;
     for (int index : order)
     {
         const Note &part = notes[index];
@@ -807,12 +821,13 @@ static void joinWrittenTies(Track &track)
             head.tie = part.tie;
             head.locked |= part.locked;
             head.edited |= part.edited;
-            absorbed.insert(part.id);
+            absorbed.insert(part.id, head.id);
         }
         if (part.tie)
             pending.insert({part.tick + part.length, part.voice, part.pitch, part.string}, headIndex);
     }
     notes.removeIf([&](const Note &n) { return absorbed.contains(n.id); });
+    return absorbed;
 }
 
 Score Score::parse(const QByteArray &bytes)
@@ -883,6 +898,14 @@ Score Score::parse(const QByteArray &bytes)
                                 n["technique"].toString(), n["sourceTick"].toInt(-1),
                                 n["sourceLength"].toInt(), n["sourceVelocity"].toInt(), n["edited"].toBool(),
                                 n["tuplet"].toInt()});
+            if (n.contains("harmonic"))
+            {
+                const auto h = n.value("harmonic").toObject();
+                const auto kind = h.value("kind").toString();
+                require(kind == "natural" || kind == "artificialOctave");
+                t.notes.last().harmonic = Harmonic{kind == "natural" ? Harmonic::Natural : Harmonic::ArtificialOctave,
+                                                   h.value("baseFret").toInt(-1), h.value("touchFret").toInt(-1)};
+            }
         }
         for (auto item : obj["controls"].toArray())
         {
@@ -902,7 +925,7 @@ Score Score::parse(const QByteArray &bytes)
     score.rebuild();
     require(score.end() <= maxTick);
     for (auto &track : score.tracks)
-        joinWrittenTies(track);
+        track.joinWrittenTies();
     require(score.validate().isEmpty());
     return score;
 }

@@ -14,6 +14,139 @@ using namespace mt;
 int main(int argc, char **argv)
 {
     {
+        // A single barre may pass below higher frets. An intervening open
+        // string makes two separate fingers necessary at fret 1.
+        Track t;
+        auto grip = [&](QVector<int> frets) {
+            t.notes.clear();
+            for (int s = 0; s < frets.size(); ++s)
+            {
+                t.notes.append(Note{s+1, 0, quarter, t.openPitch(s) + frets[s], s});
+                t.notes.last().locked = true;
+            }
+        };
+        QString issue;
+        grip({1, 1, 2, 3, 3, 1});
+        auto choices = tabChoices(t, 5, nullptr, {}, &issue);
+        CHECK(!choices.isEmpty() && choices.first().fingers == 3 && issue.isEmpty());
+        grip({1, 0, 1, 2, 3, 4});
+        auto before = t.notes;
+        CHECK(!t.midi2tab(5, nullptr, &issue) && !issue.isEmpty() && t.notes == before);
+        t.partialMask = 2;
+        t.partialCapo = 2;
+        grip({1, 0, 1, 2, 3, 4});
+        CHECK(t.midi2tab(5, nullptr, &issue) && issue.isEmpty());
+        grip({2, 2});
+        CHECK(!t.midi2tab(1) && t.midi2tab(2));
+        t = Track{};
+        t.tuning.append(35);
+        t.notes = {{1, 0, quarter, 35}, {2, 0, quarter, 40}};
+        CHECK(t.midi2tab(5) && t.notes[0].string == 6 && t.notes[1].string == 5);
+        t = Track{};
+        grip({2, 5, 13, 16, 18, 2});
+        CHECK(!t.midi2tab(5, nullptr, &issue) && !issue.isEmpty());
+        for (auto &n : t.notes)
+            n.locked = false;
+        before = t.notes;
+        CHECK(t.midi2tab(5, nullptr, &issue) && before.size() == t.notes.size());
+        int low = 99, high = 0, missing = 0;
+        for (int i = 0; i < t.notes.size(); ++i)
+        {
+            const Note &n = t.notes[i];
+            before[i].string = n.string;
+            CHECK(n == before[i]);
+            if (n.string < 0)
+                ++missing;
+            else if (int f = t.tabFret(n))
+            {
+                low = qMin(low, f);
+                high = qMax(high, f);
+            }
+        }
+        CHECK(high - low <= 5 && (missing != 0) == !issue.isEmpty());
+    }
+    {
+        Score score;
+        Track t;
+        for (int hold : {quarter, 2 * quarter})
+        {
+            t.notes = {{1, 0, 960, 48, 5, 2}, {2, 0, hold, 55, 2}, {3, 480, 480, 63, 2},
+                       {4, 1920, 480, 72, 0}, {5, 1920, 480, 67, 1}};
+            t.notes[3].locked = t.notes[4].locked = true;
+            CHECK(t.midi2tab(5, &score));
+            CHECK(t.notes[0].string == 4 && t.notes[1].string == 2 && t.notes[2].string == 1);
+            CHECK(t.notes[3].string == 0 && t.notes[4].string == 1);
+            auto again = t.notes;
+            CHECK(t.midi2tab(5, &score) && t.notes == again);
+        }
+        t.notes = {{1, 0, 120, 68, 0}, {2, 0, 120, 64, 1}, {3, 0, 120, 57, 2},
+                   {4, 120, 120, 68, 3}, {5, 240, 120, 63, 4}};
+        CHECK(t.midi2tab(5, &score) && t.notes[3].string == 0 && t.notes[4].string == 1);
+        // A short interval favours remaining at VIII. With two seconds
+        // available to move, the same phrase can comfortably return to IV.
+        score.bars.append(Bar{});
+        score.bars.last().tempo = 240;
+        t.notes = {{1, 1920, 480, 72, 0}, {2, 2400, 480, 63}};
+        t.notes[0].locked = true;
+        CHECK(t.midi2tab(5, &score) && t.notes[1].string == 2);
+        score.bars.last().tempo = 30;
+        CHECK(t.midi2tab(5, &score) && t.notes[1].string == 1);
+        t.notes = {{1, 0, 600, 64, 0}, {2, 240, 600, 64}, {3, 720, 240, 65, 1}};
+        QString issue;
+        auto choices = tabChoices(t, 5, &score, {2}, &issue);
+        CHECK(!choices.isEmpty() && issue.isEmpty());
+        for (const auto &c : choices)
+            CHECK(c.strings.size() == 1 && c.strings.value(1) >= 2);
+        score.sourceTab = true;
+        CHECK(tabChoices(t, 5, &score, {2}, &issue).isEmpty() && !issue.isEmpty());
+        CHECK(!t.midi2tab(5, &score, &issue) && t.notes[1].string == -1);
+        t.notes = {{1, 0, quarter, 99}};
+        CHECK(tabChoices(t, 5, nullptr, {1}, &issue).isEmpty() && !issue.isEmpty());
+        CHECK(t.midi2tab(5, nullptr, &issue) && issue.contains("unassigned") && t.notes[0].pitch == 99);
+        // A new bass attack must not replace the melody's previous string.
+        t.notes = {{1, 0, 120, 64, 1, 1}, {2, 120, 480, 45, 4, 2}, {3, 240, 120, 64, 0, 1}};
+        t.notes[0].locked = true;
+        auto melody = tabChoices(t, 5, nullptr, {3}, &issue, 12);
+        t.notes[2].voice = 3;
+        // Include the fixed first note explicitly in the control so both
+        // searches charge for the same preceding grip and physical travel.
+        auto independent = tabChoices(t, 5, nullptr, {1, 3}, &issue, 12);
+        auto costOn = [](const QVector<TabChoice> &options, int string) {
+            for (const auto &pick : options)
+                if (pick.strings.value(2) == string)
+                    return pick.cost;
+            return -1.;
+        };
+        CHECK(costOn(independent, 0) >= 0 && costOn(melody, 0) > costOn(independent, 0));
+        CHECK(costOn(independent, 1) >= 0 && costOn(melody, 1) == costOn(independent, 1));
+        // Fresh editor ties still have two IDs. A selection cannot change
+        // just one half, and the rest of the chord cannot steal the string.
+        t.notes = {{1, 0, 480, 64, 0}, {2, 480, 480, 64, 0}, {3, 480, 240, 69, 1, 2}};
+        t.notes.first().tie = true;
+        CHECK(tabChoices(t, 5, nullptr, {2}, &issue).isEmpty() && !issue.isEmpty());
+        auto tied = tabChoices(t, 5, nullptr, {1, 2}, &issue);
+        CHECK(!tied.isEmpty());
+        for (const auto &c : tied)
+            CHECK(c.strings.size() == 2 && c.strings[0] == c.strings[1] && c.strings[0] != 1);
+        CHECK(t.midi2tab(5) && t.notes.size() == 3 && t.notes[0].tie);
+        CHECK(t.notes[0].string == t.notes[1].string && t.notes[1].string != t.notes[2].string);
+        // Exhaustively check a small chord against an independent enumeration.
+        t.notes = {{1, 0, quarter, 61}, {2, 0, quarter, 68}};
+        auto all = tabChoices(t, 5, nullptr, {1, 2}, &issue, 96);
+        int expected = 0;
+        for (int a = 0; a < t.strings(); ++a)
+            for (int b = 0; b < t.strings(); ++b)
+                if (a != b && t.fits(t.notes[0], a) && t.fits(t.notes[1], b) &&
+                    qAbs(t.fret(61, a) - t.fret(68, b)) <= 5)
+                {
+                    ++expected;
+                    CHECK(std::any_of(all.cbegin(), all.cend(), [&](const auto &c) {
+                        return c.strings.value(0) == a && c.strings.value(1) == b;
+                    }));
+                }
+        CHECK(expected == all.size());
+    }
+    {
         Track t;
         t.notes = {{1, 0, quarter, 64}, {2, quarter, quarter, 69}};
         CHECK(t.midi2tab(5));
@@ -39,13 +172,43 @@ int main(int argc, char **argv)
         auto protectedScore = Score::parse(QJsonDocument(old).toJson());
         CHECK(protectedScore.sourceTab && Score::parse(protectedScore.json()).sourceTab);
     }
+    {
+        Score score;
+        auto &t = score.tracks[0];
+        t.high = 12;
+        t.notes = {{1, 0, 480, 69, 0}, {2, 480, 480, 69, 4}, {3, 960, 480, 69, 2}};
+        t.notes[1].harmonic = Harmonic{Harmonic::Natural, 0, 5};
+        t.notes[1].technique = "Natural harmonic|Let ring";
+        t.notes[2].harmonic = Harmonic{Harmonic::ArtificialOctave, 2, 14};
+        t.notes[2].technique = "Artificial harmonic|Let ring";
+        for (auto &n : t.notes)
+            n.locked = true;
+        score.rebuild();
+        CHECK(score.validate().isEmpty() && Score::parse(score.json()) == score);
+        CHECK(t.midi2tab(5));
+        t.optimise();
+        for (const auto &n : t.notes)
+            CHECK(t.playbackPitch(n) == 69 && t.tabFret(n) == (n.id == 3 ? 2 : 5) && n.locked);
+        auto before = t;
+        t.partialCapo = 2;
+        t.partialMask = 4;
+        CHECK(t.retune(before, true).isEmpty() && t.notes.last().pitch == 71 && t.tabFret(t.notes.last()) == 2);
+        t.notes.last().harmonic->touchFret = 13;
+        CHECK(!score.validate().isEmpty());
+    }
     // Optionally check a converted local score without committing the user's music.
-    if (argc == 2)
+    if (argc == 2 || argc == 3)
     {
         QFile input(QString::fromLocal8Bit(argv[1]));
         CHECK(input.open(QIODevice::ReadOnly));
         const auto score = Score::parse(input.readAll());
         CHECK(Score::parse(score.json()) == score);
+        if (argc == 3)
+        {
+            QFile output(QString::fromLocal8Bit(argv[2]));
+            CHECK(output.open(QIODevice::WriteOnly));
+            CHECK(output.write(score.json()) == score.json().size());
+        }
         QMap<QString, int> combinations;
         for (const auto &track : score.tracks)
             for (const auto &note : track.notes)

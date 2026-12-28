@@ -20,6 +20,9 @@ if(EMSCRIPTEN)
     add_subdirectory(src/web)
     return()
 endif()
+add_executable(mt-spectrum src/GuitarSpectrum.cpp)
+target_compile_features(mt-spectrum PRIVATE cxx_std_20)
+target_link_libraries(mt-spectrum PRIVATE Qt6::Core)
 add_library(mt_editor STATIC
     src/gui/AgentPanel.cpp
     src/gui/Arrangement.cpp
@@ -29,6 +32,7 @@ add_library(mt_editor STATIC
     src/gui/StaffRhythm.cpp
     src/gui/MuseEngraving.cpp
     src/gui/Tuning.cpp
+    src/gui/Metronome.cpp
     src/gui/Transport.cpp
     src/gui/JazzSampler.cpp
     src/gui/Studio.cpp
@@ -44,9 +48,15 @@ add_custom_target(mt_exchange ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/exchange.py"
         "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/exchange.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/guitar_evidence.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/guitar_evidence.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/guitar_review.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/guitar_review.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/guitar_passages.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/guitar_passages.py"
 )
 set_target_properties(MTApplication PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
-add_dependencies(MTApplication mt_exchange)
+add_dependencies(MTApplication mt_exchange mt-spectrum)
 if(YUE_DIR)
     add_subdirectory(src/vulkan)
     set_target_properties(mt-transcribe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -68,7 +78,7 @@ if(MT_TESTS)
     add_dependencies(editor_check mt_exchange)
     set_target_properties(editor_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
     target_link_libraries(editor_check PRIVATE mt_editor Qt6::Test)
-    qt_add_resources(editor_check "music_test" PREFIX "/" BASE "src/gui" FILES src/gui/Leland.otf src/gui/click.wav src/gui/click-accent.wav)
+    qt_add_resources(editor_check "music_test" PREFIX "/" BASE "src/gui" FILES src/gui/Leland.otf src/gui/click.wav src/gui/click-accent.wav src/gui/chevron-up.svg src/gui/chevron-down.svg)
     if(TARGET mt-fret)
         add_dependencies(editor_check mt-fret)
     endif()
@@ -79,4 +89,4 @@ if(MT_TESTS)
     set_tests_properties(editor PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
-qt_add_resources(MTApplication "music" PREFIX "/" BASE "src/gui" FILES src/gui/Leland.otf src/gui/Leland-LICENSE.txt src/gui/click.wav src/gui/click-accent.wav)
+qt_add_resources(MTApplication "music" PREFIX "/" BASE "src/gui" FILES src/gui/Leland.otf src/gui/Leland-LICENSE.txt src/gui/click.wav src/gui/click-accent.wav src/gui/chevron-up.svg src/gui/chevron-down.svg)

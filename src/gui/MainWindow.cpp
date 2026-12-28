@@ -348,7 +348,7 @@ class Workspace : public QObject
                 if (n->string >= 0)
                     detail += QString("    %1:%2%3")
                                   .arg(n->string + 1)
-                                  .arg(d.track().fret(n->pitch, n->string))
+                                  .arg(d.track().tabFret(*n))
                                   .arg(n->locked ? "  Locked" : "");
                 else if (d.track().guitar)
                     detail += "    No playable string";
@@ -488,6 +488,9 @@ class Workspace : public QObject
         }
         if (worker.exitCode() || worker.exitStatus() != QProcess::NormalExit)
             throw std::runtime_error(worker.readAllStandardError().right(1500).constData());
+        const auto warning = QString::fromUtf8(worker.readAllStandardError()).trimmed();
+        if (warning.startsWith("GP warning:"))
+            QMessageBox::warning(window, "Check harmonic pitches", warning);
         return worker.readAllStandardOutput();
     }
     void open(QString path, int span = -1)
@@ -504,6 +507,7 @@ class Workspace : public QObject
             Score incoming = Score::parse(native ? file.readAll() : convert("read", path));
             const auto suffix = QFileInfo(path).suffix().toLower();
             const bool midi = suffix == "mid" || suffix == "midi";
+            QStringList tabWarnings;
             if (!native && !midi)
                 for (const auto &t : std::as_const(incoming.tracks))
                     if (t.guitar && std::any_of(t.notes.cbegin(), t.notes.cend(), [](auto &n) { return n.string >= 0; }))
@@ -519,7 +523,15 @@ class Workspace : public QObject
                 {
                     if (span >= 0 && t.guitar && suffix == "json" &&
                         std::none_of(t.notes.begin(), t.notes.end(), [](auto &n) { return n.locked; }))
-                        d.report(fretEngine.arrange(t, span, fretMode->currentIndex(), window));
+                    {
+                        QString issue;
+                        if (fretMode->currentIndex() == 3)
+                            t.midi2tab(span, &incoming, &issue);
+                        else
+                            issue = fretEngine.arrange(t, span, fretMode->currentIndex(), window, &incoming);
+                        if (!issue.isEmpty())
+                            tabWarnings << t.name + " · " + issue;
+                    }
                     else if (t.guitar &&
                         std::any_of(t.notes.begin(), t.notes.end(), [](auto &n) { return n.string < 0; }))
                     {
@@ -539,7 +551,12 @@ class Workspace : public QObject
                             t.flats = current.flats;
                         }
                         if ((midi || suffix == "json") && fretMode->currentIndex() == 3 && !t.drums)
-                            t.midi2tab(editSpan->value());
+                        {
+                            QString issue;
+                            t.midi2tab(editSpan->value(), &incoming, &issue);
+                            if (!issue.isEmpty())
+                                tabWarnings << t.name + " · " + issue;
+                        }
                         else
                             t.optimise();
                     }
@@ -548,6 +565,8 @@ class Workspace : public QObject
             chooseTrack(0);
             rememberRecent(path);
             tabs->setCurrentIndex(0);
+            if (!tabWarnings.isEmpty())
+                d.report(tabWarnings.join(" · "));
         }
         catch (const std::exception &ex)
         {
@@ -762,7 +781,7 @@ class Workspace : public QObject
                                  : inputs.size() > 1 ? "Combined"
                                                      : "Kept";
                 QString tab =
-                    out ? QString("%1 / %2").arg(out->string + 1).arg(target.fret(out->pitch, out->string)) : "—";
+                    out ? QString("%1 / %2").arg(out->string + 1).arg(target.tabFret(*out)) : "—";
                 QStringList cells{QString::number(d.score.barAt(n.tick) + 1), inputs.join(", "), pitchName(n.pitch),
                                   result, tab};
                 for (int col = 0; col < cells.size(); ++col)
@@ -1100,6 +1119,107 @@ class Workspace : public QObject
                         request["duration"].toDouble() < 60 ? "4096" : "16384"});
     }
 
+    void previewFingerings()
+    {
+        if (d.score.sourceTab)
+            return d.report("Original TAB preserved. Fingering changes are disabled for this score.");
+        if (d.selection.isEmpty())
+            return d.report("Select guitar notes to preview fingerings.");
+        const auto snapshot = d.score;
+        const int part = d.part, span = editSpan->value();
+        const auto ids = d.selection;
+        const auto &track = snapshot.tracks[part];
+        QString issue;
+        auto options = tabChoices(track, span, &snapshot, ids, &issue, 5);
+        if (options.isEmpty())
+            return d.report(issue);
+        options.removeIf([&](const TabChoice &choice) {
+            for (auto it = choice.strings.cbegin(); it != choice.strings.cend(); ++it)
+                if (track.notes[it.key()].string != it.value())
+                    return false;
+            return true;
+        });
+        if (options.isEmpty())
+            return d.report("No other playable fingering found. Check the span, locks and held strings.");
+
+        QDialog dialog(window);
+        dialog.setWindowTitle("Alternative fingerings");
+        dialog.setObjectName("fingeringPreview");
+        auto layout = new QVBoxLayout(&dialog);
+        auto choices = new QComboBox;
+        choices->setObjectName("fingeringChoices");
+        choices->setAccessibleName("Fingering to preview");
+        for (int i = 0; i < options.size(); ++i)
+        {
+            const auto &option = options[i];
+            choices->addItem(QString("Option %1    ·    Span %2    ·    Up to %3 fingers    ·    Travel %4 frets")
+                             .arg(i+1).arg(option.span).arg(option.fingers).arg(option.travel, 0, 'f', 1));
+        }
+        layout->addWidget(choices);
+        auto info = new QLabel;
+        layout->addWidget(info);
+        auto table = new QTableWidget(int(options.first().strings.size()), 4);
+        table->setObjectName("fingeringChanges");
+        table->setHorizontalHeaderLabels({"Bar / beat", "Note", "Current", "Proposed"});
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->verticalHeader()->hide();
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        layout->addWidget(table);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText("Apply fingering");
+        layout->addWidget(buttons);
+        auto update = [&](int index) {
+            const auto &option = options[index];
+            int changed = 0, row = 0;
+            for (auto it = option.strings.cbegin(); it != option.strings.cend(); ++it)
+            {
+                const Note &n = track.notes[it.key()];
+                int bar = snapshot.barAt(n.tick);
+                double beat = 1. + (n.tick - snapshot.boundaries[bar]) * snapshot.bars[bar].unit / (4. * quarter);
+                auto position = [&](int string) {
+                    if (string < 0)
+                        return QString("Unassigned");
+                    Note temp = n;
+                    temp.string = string;
+                    return QString("%1 : %2").arg(string+1).arg(track.tabFret(temp));
+                };
+                auto cell = [&](int column, const QString &value) {
+                    auto item = new QTableWidgetItem(value);
+                    item->setTextAlignment(Qt::AlignCenter);
+                    table->setItem(row, column, item);
+                };
+                cell(0, QString("%1 / %2").arg(bar+1).arg(beat, 0, 'f', 2));
+                cell(1, pitchName(n.pitch, track.flats));
+                cell(2, position(n.string));
+                cell(3, position(it.value()));
+                if (n.string != it.value())
+                {
+                    ++changed;
+                    auto font = table->font();
+                    font.setBold(true);
+                    table->item(row, 3)->setFont(font);
+                }
+                ++row;
+            }
+            info->setText(QString("%1 of %2 positions change. Columns show string : fret.").arg(changed).arg(row));
+        };
+        connect(choices, &QComboBox::currentIndexChanged, &dialog, update);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        update(0);
+        dialog.resize(540, 370);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        if (d.part != part || d.selection != ids || d.score != snapshot || editSpan->value() != span)
+            return d.report("The score or selection changed. Preview the fingerings again.");
+        const auto &pick = options[choices->currentIndex()];
+        d.change([&] {
+            for (auto it = pick.strings.cbegin(); it != pick.strings.cend(); ++it)
+                d.track().notes[it.key()].string = it.value();
+        }, false, true);
+    }
+
     void regenerateTab()
     {
         const auto &track = d.track();
@@ -1114,7 +1234,7 @@ class Workspace : public QObject
             return d.report("Locked fingerings preserved. Unlock them to apply the fret span.");
         }
         auto arranged = track;
-        const auto engine = fretEngine.arrange(arranged, editSpan->value(), fretMode->currentIndex(), window);
+        const auto engine = fretEngine.arrange(arranged, editSpan->value(), fretMode->currentIndex(), window, &d.score);
         QHash<int, int> pitches;
         for (const auto &n : track.notes)
             pitches.insert(n.id, n.pitch);
@@ -1135,7 +1255,7 @@ class Workspace : public QObject
             for (const auto &n : d.track().notes)
                 remaining.insert(n.id);
             d.selection.intersect(remaining);
-        });
+        }, false, fretMode->currentIndex() == 3);
         d.report(engine);
     }
     void setupMenus()
@@ -1280,6 +1400,7 @@ class Workspace : public QObject
             });
         });
         action(edit, "Regenerate TAB", {}, [this] { regenerateTab(); });
+        action(edit, "Alternative fingerings", {}, [this] { previewFingerings(); });
         action(edit, "Quantise to grid", QKeySequence("Q"), [this] {
             d.editNotes(
                 [&](Note &n) {
@@ -1657,6 +1778,24 @@ class Workspace : public QObject
         };
         auto explorerButton = activity("Explorer", 0xe8b7);
         transcribeButton = activity("Transcription", 0xe8d6);
+        auto editButton = activity("Editing tools", 0xe70f);
+        editButton->setToolTip("Editing tools (F2)");
+        editButton->setCheckable(true);
+        auto toggleTools = tools->toggleViewAction();
+        editButton->setChecked(toggleTools->isChecked());
+        connect(toggleTools, &QAction::toggled, editButton, &QToolButton::setChecked);
+        connect(editButton, &QToolButton::clicked, this, [this, tools, editButton] {
+            if (tools->isFloating() || window->dockWidgetArea(tools) != Qt::LeftDockWidgetArea)
+            {
+                tools->setFloating(false);
+                window->splitDockWidget(navigation, tools, Qt::Horizontal);
+                tools->show();
+                tools->raise();
+                editButton->setChecked(true);
+                return;
+            }
+            tools->toggleViewAction()->trigger();
+        });
         for (auto button : {explorerButton, transcribeButton})
         {
             int index = button == explorerButton ? 0 : 1;
@@ -1708,7 +1847,8 @@ class Workspace : public QObject
         auto click = bar->addAction("Metronome");
         click->setCheckable(true);
         click->setToolTip("Toggle metronome click");
-        connect(click, &QAction::toggled, this, [this](bool enabled) { transport.metronome = enabled; });
+        connect(click, &QAction::toggled, this, [this](bool enabled) { transport.metronome.enabled = enabled; });
+        tempo->setObjectName("transportTempo");
         tempo->setRange(1, 999);
         tempo->setSuffix(" bpm");
         tempo->setKeyboardTracking(false);
@@ -1830,6 +1970,9 @@ class Workspace : public QObject
         fretMode->setObjectName("fretEngine");
         fretMode->setToolTip("MIDI2Tab preserves pitches and leaves unplayable notes unassigned. Original TAB is protected.");
         edit->addWidget(fretMode, 3, 0, 1, 2);
+        auto alternative = button(edit, 4, 0, "Alternative fingerings", 2);
+        alternative->setToolTip("Preview MIDI2Tab alternatives for the selected notes.");
+        connect(alternative, &QPushButton::clicked, this, [this] { previewFingerings(); });
         auto composition = section("Composition");
         connect(button(composition, 0, 0, "Meter / repeats"), &QPushButton::clicked, this,
                 [this] { barSettings(); });
@@ -2192,7 +2335,26 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         QComboBox, QSpinBox, QLineEdit, QPlainTextEdit, QTextEdit, QListView, QMenu {
             background:#252525; border:1px solid #383838; padding:3px 5px;
         }
-        QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border-color:#0078d4; }
+        QComboBox, QAbstractSpinBox {
+            background:#1b1b1b; border:1px solid #333333; border-radius:5px;
+            padding:4px 23px 4px 7px; color:#cccccc;
+        }
+        QComboBox QLineEdit, QAbstractSpinBox QLineEdit { background:transparent; border:none; padding:0; }
+        QAbstractSpinBox::up-button, QAbstractSpinBox::down-button, QComboBox::drop-down {
+            subcontrol-origin:padding; width:21px; border:none; background:transparent;
+        }
+        QAbstractSpinBox::up-button { subcontrol-position:top right; }
+        QAbstractSpinBox::down-button { subcontrol-position:bottom right; }
+        QComboBox::drop-down { subcontrol-position:center right; }
+        QAbstractSpinBox::up-arrow { image:url(:/chevron-up.svg); width:11px; height:9px; }
+        QAbstractSpinBox::down-arrow, QComboBox::down-arrow {
+            image:url(:/chevron-down.svg); width:11px; height:9px;
+        }
+        QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover, QComboBox::drop-down:hover {
+            background:#303030; border-radius:4px;
+        }
+        QAbstractSpinBox:disabled, QComboBox:disabled { color:#777777; }
+        QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border-color:#0078d4; }
         QPlainTextEdit#conversation { background:#181818; }
         QPushButton, QToolButton { padding:4px 6px; border:none; border-radius:2px; }
         QPushButton { background:#303030; }
